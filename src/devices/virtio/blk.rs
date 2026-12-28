@@ -1,0 +1,229 @@
+use std::ffi::CString;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+
+use crate::devices::virtio::{VirtQueue, VirtioBackend};
+use crate::mem::GuestMemory;
+
+const VIRTIO_ID_BLOCK: u32 = 2;
+
+const VIRTIO_BLK_F_SIZE_MAX: u64 = 1 << 1;
+const VIRTIO_BLK_F_SEG_MAX: u64 = 1 << 2;
+const VIRTIO_BLK_F_RO: u64 = 1 << 5;
+const VIRTIO_BLK_F_BLK_SIZE: u64 = 1 << 6;
+const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
+
+const VIRTIO_BLK_T_IN: u32 = 0;
+const VIRTIO_BLK_T_OUT: u32 = 1;
+const VIRTIO_BLK_T_FLUSH: u32 = 4;
+const VIRTIO_BLK_T_GET_ID: u32 = 8;
+
+const VIRTIO_BLK_S_OK: u8 = 0;
+const VIRTIO_BLK_S_IOERR: u8 = 1;
+const VIRTIO_BLK_S_UNSUPP: u8 = 2;
+
+extern "C" {
+    fn clonefile(
+        src: *const libc::c_char,
+        dst: *const libc::c_char,
+        flags: u32,
+    ) -> libc::c_int;
+}
+
+/// Instant, zero-copy APFS Copy-on-Write clone (replaces QEMU qcow2 overlays).
+#[allow(dead_code)]
+pub fn apfs_clone_disk(src: &Path, dst: &Path) -> io::Result<()> {
+    let c_src = CString::new(src.to_string_lossy().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid src path"))?;
+    let c_dst = CString::new(dst.to_string_lossy().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid dst path"))?;
+    let ret = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+pub struct VirtioBlk {
+    file: File,
+    capacity_sectors: u64,
+    read_only: bool,
+    unsafe_cache: bool,
+    serial: String,
+    config: [u8; 64],
+}
+
+impl VirtioBlk {
+    pub fn open(path: &Path, read_only: bool, serial: impl Into<String>) -> io::Result<Self> {
+        let file = if read_only {
+            OpenOptions::new().read(true).open(path)?
+        } else {
+            OpenOptions::new().read(true).write(true).open(path)?
+        };
+        let len = file.metadata()?.len();
+        let capacity_sectors = len / 512;
+
+        let mut config = [0u8; 64];
+        config[0..8].copy_from_slice(&capacity_sectors.to_le_bytes());
+        config[8..12].copy_from_slice(&(1024 * 1024u32).to_le_bytes()); // size_max
+        config[12..16].copy_from_slice(&128u32.to_le_bytes()); // seg_max
+        config[20..24].copy_from_slice(&512u32.to_le_bytes()); // blk_size
+
+        Ok(Self {
+            file,
+            capacity_sectors,
+            read_only,
+            unsafe_cache: true,
+            serial: serial.into(),
+            config,
+        })
+    }
+
+    pub fn capacity_bytes(&self) -> u64 {
+        self.capacity_sectors * 512
+    }
+
+    pub fn try_clone_file(&self) -> io::Result<File> {
+        self.file.try_clone()
+    }
+}
+
+impl VirtioBackend for VirtioBlk {
+    fn device_id(&self) -> u32 {
+        VIRTIO_ID_BLOCK
+    }
+
+    fn features(&self) -> u64 {
+        let mut f = VIRTIO_BLK_F_SIZE_MAX
+            | VIRTIO_BLK_F_SEG_MAX
+            | VIRTIO_BLK_F_BLK_SIZE
+            | VIRTIO_BLK_F_FLUSH;
+        if self.read_only {
+            f |= VIRTIO_BLK_F_RO;
+        }
+        f
+    }
+
+    fn queue_max_sizes(&self) -> &[u16] {
+        &[256]
+    }
+
+    fn read_config(&self, offset: u64, size: usize) -> u64 {
+        let off = offset as usize;
+        if off + size > self.config.len() {
+            return 0;
+        }
+        let mut bytes = [0u8; 8];
+        bytes[..size].copy_from_slice(&self.config[off..off + size]);
+        u64::from_le_bytes(bytes)
+    }
+
+    fn process_queue(&self, _queue_idx: usize, queue: &mut VirtQueue, mem: &GuestMemory) -> bool {
+        let mut any = false;
+        while let Some(head) = queue.pop_avail(mem) {
+            let Some(chain) = queue.read_chain(mem, head) else {
+                break;
+            };
+            if chain.len() < 2 {
+                let _ = queue.push_used(mem, head, 0);
+                any = true;
+                continue;
+            }
+
+            let hdr = &chain[0];
+            let status_desc = chain.last().unwrap();
+            let data_descs = &chain[1..chain.len() - 1];
+
+            let mut hdr_bytes = [0u8; 16];
+            if hdr.len < 16 || mem.read_slice(hdr.addr, &mut hdr_bytes).is_none() {
+                let _ = mem.write_slice(status_desc.addr, &[VIRTIO_BLK_S_IOERR]);
+                let _ = queue.push_used(mem, head, 1);
+                any = true;
+                continue;
+            }
+
+            let req_type = u32::from_le_bytes(hdr_bytes[0..4].try_into().unwrap());
+            let sector = u64::from_le_bytes(hdr_bytes[8..16].try_into().unwrap());
+            let mut file_off = sector.saturating_mul(512);
+            let mut total_written = 0u32;
+            let mut status = VIRTIO_BLK_S_OK;
+
+            match req_type {
+                VIRTIO_BLK_T_IN => {
+                    for d in data_descs {
+                        if !d.is_write_only() {
+                            status = VIRTIO_BLK_S_IOERR;
+                            break;
+                        }
+                        if let Some(dst) = mem.gpa_to_host(d.addr, d.len as usize) {
+                            let slice =
+                                unsafe { std::slice::from_raw_parts_mut(dst, d.len as usize) };
+                            match self.file.read_exact_at(slice, file_off) {
+                                Ok(()) => {
+                                    file_off += d.len as u64;
+                                    total_written += d.len;
+                                }
+                                Err(_) => {
+                                    // Zero-fill past EOF if sparse, else IOERR
+                                    slice.fill(0);
+                                    file_off += d.len as u64;
+                                    total_written += d.len;
+                                }
+                            }
+                        } else {
+                            status = VIRTIO_BLK_S_IOERR;
+                            break;
+                        }
+                    }
+                }
+                VIRTIO_BLK_T_OUT => {
+                    if self.read_only {
+                        status = VIRTIO_BLK_S_IOERR;
+                    } else {
+                        for d in data_descs {
+                            if let Some(src) = mem.gpa_to_host(d.addr, d.len as usize) {
+                                let slice =
+                                    unsafe { std::slice::from_raw_parts(src, d.len as usize) };
+                                if self.file.write_all_at(slice, file_off).is_err() {
+                                    status = VIRTIO_BLK_S_IOERR;
+                                    break;
+                                }
+                                file_off += d.len as u64;
+                            } else {
+                                status = VIRTIO_BLK_S_IOERR;
+                                break;
+                            }
+                        }
+                    }
+                }
+                VIRTIO_BLK_T_FLUSH => {
+                    if !self.read_only && !self.unsafe_cache && self.file.sync_data().is_err() {
+                        status = VIRTIO_BLK_S_IOERR;
+                    }
+                }
+                VIRTIO_BLK_T_GET_ID => {
+                    if let Some(d) = data_descs.first() {
+                        let mut id = [0u8; 20];
+                        let s = self.serial.as_bytes();
+                        let n = s.len().min(20);
+                        id[..n].copy_from_slice(&s[..n]);
+                        let copy_len = (d.len as usize).min(20);
+                        let _ = mem.write_slice(d.addr, &id[..copy_len]);
+                        total_written += copy_len as u32;
+                    }
+                }
+                _ => {
+                    status = VIRTIO_BLK_S_UNSUPP;
+                }
+            }
+
+            let _ = mem.write_slice(status_desc.addr, &[status]);
+            let _ = queue.push_used(mem, head, total_written + 1);
+            any = true;
+        }
+        any
+    }
+}

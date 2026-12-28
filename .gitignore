@@ -1,0 +1,5 @@
+/target
+*.avd
+*.img
+*.qcow2
+.DS_Store
