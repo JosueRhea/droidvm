@@ -1,0 +1,25 @@
+[package]
+name = "droidvm-launcher"
+version = "0.1.0"
+edition = "2024"
+description = "Desktop launcher for droidvm, built with Rune (anomalyco/rune)"
+
+[[bin]]
+name = "droidvm-launcher"
+path = "src/main.rs"
+
+[[bin]]
+name = "emulator"
+path = "src/bin/emulator.rs"
+
+[workspace]
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "ea6b329c0192d5542c46f55d32feb45abb025111", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "ea6b329c0192d5542c46f55d32feb45abb025111" }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

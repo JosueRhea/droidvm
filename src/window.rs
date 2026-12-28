@@ -1,12 +1,12 @@
 use std::ffi::{c_char, c_void, CString};
 use std::sync::{Arc, OnceLock};
 
-use crate::devices::virtio::input::{VirtioKeyboard, VirtioTouchscreen};
+use crate::devices::virtio::input::{Keyboard, Touchscreen};
 
 type TouchCb = extern "C" fn(bool, i32, i32);
 type KeyCb = extern "C" fn(u16, bool);
 type CloseCb = extern "C" fn();
-type ResizeCb = extern "C" fn(i32, i32);
+type ResizeCb = extern "C" fn(i32, i32, f32);
 
 extern "C" {
     fn droidvm_window_create(
@@ -20,14 +20,16 @@ extern "C" {
     ) -> *mut c_void;
     fn droidvm_window_run_loop();
     fn droidvm_window_stop();
-    fn droidvm_window_present_rgba(w: i32, h: i32, rgba_pixels: *const u8);
+    fn droidvm_window_get_size(w: *mut i32, h: *mut i32, scale: *mut f32);
+    fn droidvm_max_fps() -> i32;
+    fn droidvm_run_on_main_thread(f: extern "C" fn(*mut c_void), ctx: *mut c_void);
 }
 
 struct WindowHooks {
-    touch: Option<Arc<VirtioTouchscreen>>,
-    keyboard: Option<Arc<VirtioKeyboard>>,
+    touch: Option<Arc<Touchscreen>>,
+    keyboard: Option<Arc<Keyboard>>,
     on_close: Option<Box<dyn Fn() + Send + Sync>>,
-    on_resize: Option<Box<dyn Fn(i32, i32) + Send + Sync>>,
+    on_resize: Option<Box<dyn Fn(i32, i32, f32) + Send + Sync>>,
 }
 
 static HOOKS: OnceLock<std::sync::Mutex<WindowHooks>> = OnceLock::new();
@@ -67,24 +69,46 @@ extern "C" fn on_close_trampoline() {
     }
 }
 
-extern "C" fn on_resize_trampoline(w: i32, h_px: i32) {
+extern "C" fn on_resize_trampoline(w: i32, h_pt: i32, scale: f32) {
     if let Ok(h) = hooks().lock() {
         if let Some(ref cb) = h.on_resize {
-            cb(w, h_px);
+            cb(w, h_pt, scale);
         }
     }
 }
 
-/// Wrapper around an opaque macOS `NSView*` handle safe to send to the VM thread
-/// for `gfxstream_backend_setup_window`.
+/// The display's `NSWindow*`, safe to hand to the VM thread.
 #[derive(Clone, Copy)]
-#[allow(dead_code)]
 pub struct NativeWindowHandle(pub *mut c_void);
 
 unsafe impl Send for NativeWindowHandle {}
 unsafe impl Sync for NativeWindowHandle {}
 
-/// Create the native macOS Cocoa window on the main thread and return its `NSView*`.
+impl NativeWindowHandle {
+    /// Content size in points, and the backing scale (2.0 on Retina).
+    pub fn size(&self) -> (i32, i32, f32) {
+        let (mut w, mut h, mut scale) = (0, 0, 1.0);
+        run_on_main_thread(|| unsafe { droidvm_window_get_size(&mut w, &mut h, &mut scale) });
+        (w, h, scale)
+    }
+}
+
+/// Highest refresh rate of the main screen.
+pub fn max_fps() -> u32 {
+    let mut fps = 0;
+    run_on_main_thread(|| fps = unsafe { droidvm_max_fps() });
+    if fps > 0 { fps as u32 } else { 60 }
+}
+
+/// Runs `f` on AppKit's main thread and waits for it.
+pub fn run_on_main_thread<F: FnMut()>(mut f: F) {
+    extern "C" fn call<F: FnMut()>(ctx: *mut c_void) {
+        unsafe { (*(ctx as *mut F))() }
+    }
+    unsafe { droidvm_run_on_main_thread(call::<F>, &mut f as *mut F as *mut c_void) };
+}
+
+/// Create the native macOS Cocoa window on the main thread and return its `NSWindow*`.
 pub fn create_window(win_w: i32, win_h: i32, title: &str) -> NativeWindowHandle {
     let c_title = CString::new(title).unwrap();
     let ptr = unsafe {
@@ -101,7 +125,7 @@ pub fn create_window(win_w: i32, win_h: i32, title: &str) -> NativeWindowHandle 
     NativeWindowHandle(ptr)
 }
 
-pub fn attach_input(touch: Arc<VirtioTouchscreen>, keyboard: Arc<VirtioKeyboard>) {
+pub fn attach_input(touch: Arc<Touchscreen>, keyboard: Arc<Keyboard>) {
     let mut h = hooks().lock().unwrap();
     h.touch = Some(touch);
     h.keyboard = Some(keyboard);
@@ -111,8 +135,7 @@ pub fn set_on_close<F: Fn() + Send + Sync + 'static>(f: F) {
     hooks().lock().unwrap().on_close = Some(Box::new(f));
 }
 
-#[allow(dead_code)]
-pub fn set_on_resize<F: Fn(i32, i32) + Send + Sync + 'static>(f: F) {
+pub fn set_on_resize<F: Fn(i32, i32, f32) + Send + Sync + 'static>(f: F) {
     hooks().lock().unwrap().on_resize = Some(Box::new(f));
 }
 
@@ -122,9 +145,4 @@ pub fn run_event_loop() {
 
 pub fn stop_event_loop() {
     unsafe { droidvm_window_stop() };
-}
-
-/// Present a freshly rendered RGBA8888 frame into the double-buffered Metal-backed `IOSurface` layer.
-pub fn present_rgba(w: i32, h: i32, rgba_pixels: &[u8]) {
-    unsafe { droidvm_window_present_rgba(w, h, rgba_pixels.as_ptr()) };
 }

@@ -29,7 +29,7 @@ const EV_ABS: u16 = 0x03;
 
 const SYN_REPORT: u16 = 0;
 
-const BTN_TOUCH: u16 = 330;
+pub const BTN_TOUCH: u16 = 330;
 
 const ABS_X: u16 = 0x00;
 const ABS_Y: u16 = 0x01;
@@ -41,6 +41,24 @@ const ABS_MT_TRACKING_ID: u16 = 0x39;
 const INPUT_PROP_DIRECT: u8 = 0x01;
 
 pub const TOUCH_MAX_COORD: i32 = 32767;
+
+/// The axes of the touchscreen, each with its highest value. The lowest is 0.
+pub const TOUCH_AXES: [(u16, u32); 6] = [
+    (ABS_X, TOUCH_MAX_COORD as u32),
+    (ABS_Y, TOUCH_MAX_COORD as u32),
+    (ABS_MT_SLOT, 9),
+    (ABS_MT_POSITION_X, TOUCH_MAX_COORD as u32),
+    (ABS_MT_POSITION_Y, TOUCH_MAX_COORD as u32),
+    (ABS_MT_TRACKING_ID, 65535),
+];
+
+/// The usual keys of Linux.
+pub const KEY_BITS: std::ops::RangeInclusive<usize> = 1..=255;
+
+/// Where input events go.
+pub trait EventSink: Send + Sync {
+    fn push(&self, events: &[InputEvent]);
+}
 
 #[derive(Clone, Copy)]
 pub struct InputEvent {
@@ -221,14 +239,7 @@ impl VirtioInputCore {
                     (((BTN_TOUCH as usize) / 8 + 1) as u8, data)
                 }
                 (InputKind::Touchscreen, EV_ABS) => {
-                    for code in [
-                        ABS_X,
-                        ABS_Y,
-                        ABS_MT_SLOT,
-                        ABS_MT_POSITION_X,
-                        ABS_MT_POSITION_Y,
-                        ABS_MT_TRACKING_ID,
-                    ] {
+                    for (code, _) in TOUCH_AXES {
                         set_bit(&mut data, code as usize);
                     }
                     (((ABS_MT_TRACKING_ID as usize) / 8 + 1) as u8, data)
@@ -239,7 +250,7 @@ impl VirtioInputCore {
                 }
                 (InputKind::Keyboard, EV_KEY) => {
                     // Advertise standard Linux keys 1..255 + Android KEY_APPSELECT (580)
-                    for code in 1usize..=255 {
+                    for code in KEY_BITS {
                         set_bit(&mut data, code);
                     }
                     set_bit(&mut data, 580); // KEY_APPSELECT
@@ -249,17 +260,11 @@ impl VirtioInputCore {
             },
             VIRTIO_INPUT_CFG_ABS_INFO => {
                 if let InputKind::Touchscreen = self.kind {
-                    let (min, max): (i32, i32) = match subsel as u16 {
-                        ABS_X | ABS_Y | ABS_MT_POSITION_X | ABS_MT_POSITION_Y => {
-                            (0, TOUCH_MAX_COORD)
-                        }
-                        ABS_MT_SLOT => (0, 9),
-                        ABS_MT_TRACKING_ID => (0, 65535),
-                        _ => return (0, data),
+                    let Some((_, max)) = TOUCH_AXES.iter().find(|(axis, _)| *axis == subsel as u16) else {
+                        return (0, data);
                     };
                     // struct virtio_input_absinfo { u32 min, max, fuzz, flat, res }
-                    data[0..4].copy_from_slice(&(min as u32).to_le_bytes());
-                    data[4..8].copy_from_slice(&(max as u32).to_le_bytes());
+                    data[4..8].copy_from_slice(&max.to_le_bytes());
                     (20, data)
                 } else {
                     (0, data)
@@ -270,32 +275,33 @@ impl VirtioInputCore {
     }
 }
 
-pub struct VirtioTouchscreen {
-    core: Arc<VirtioInputCore>,
+/// A touchscreen on the virtio bus, and where its events go in.
+pub fn virtio_touchscreen(mem: Arc<GuestMemory>, spi_intid: u32) -> (Arc<dyn MmioDevice>, Arc<dyn EventSink>) {
+    let core = VirtioInputCore::new(InputKind::Touchscreen, "DroidVM Touchscreen", "droidvm-touch-0", 0x0010, mem, spi_intid);
+    (Arc::new(VirtioInputMmio { core: core.clone() }), core)
+}
+
+/// A keyboard on the virtio bus, and where its events go in.
+pub fn virtio_keyboard(mem: Arc<GuestMemory>, spi_intid: u32) -> (Arc<dyn MmioDevice>, Arc<dyn EventSink>) {
+    let core = VirtioInputCore::new(InputKind::Keyboard, "DroidVM Keyboard", "droidvm-kbd-0", 0x0011, mem, spi_intid);
+    (Arc::new(VirtioInputMmio { core: core.clone() }), core)
+}
+
+impl EventSink for VirtioInputCore {
+    fn push(&self, events: &[InputEvent]) {
+        self.push_events(events);
+    }
+}
+
+pub struct Touchscreen {
+    sink: Arc<dyn EventSink>,
     next_tracking_id: AtomicI32,
     active_touch: Mutex<bool>,
 }
 
-impl VirtioTouchscreen {
-    pub fn new(mem: Arc<GuestMemory>, spi_intid: u32) -> Arc<Self> {
-        Arc::new(Self {
-            core: VirtioInputCore::new(
-                InputKind::Touchscreen,
-                "DroidVM Touchscreen",
-                "droidvm-touch-0",
-                0x0010,
-                mem,
-                spi_intid,
-            ),
-            next_tracking_id: AtomicI32::new(1),
-            active_touch: Mutex::new(false),
-        })
-    }
-
-    pub fn mmio(self: &Arc<Self>) -> Arc<dyn MmioDevice> {
-        Arc::new(VirtioInputMmio {
-            core: self.core.clone(),
-        })
+impl Touchscreen {
+    pub fn new(sink: Arc<dyn EventSink>) -> Arc<Self> {
+        Arc::new(Self { sink, next_tracking_id: AtomicI32::new(1), active_touch: Mutex::new(false) })
     }
 
     /// Deliver a single-finger touch down / move / up event in `[0..32767]` coordinates.
@@ -375,37 +381,22 @@ impl VirtioTouchscreen {
         }
 
         if !evs.is_empty() {
-            self.core.push_events(&evs);
+            self.sink.push(&evs);
         }
     }
 }
 
-pub struct VirtioKeyboard {
-    core: Arc<VirtioInputCore>,
+pub struct Keyboard {
+    sink: Arc<dyn EventSink>,
 }
 
-impl VirtioKeyboard {
-    pub fn new(mem: Arc<GuestMemory>, spi_intid: u32) -> Arc<Self> {
-        Arc::new(Self {
-            core: VirtioInputCore::new(
-                InputKind::Keyboard,
-                "DroidVM Keyboard",
-                "droidvm-kbd-0",
-                0x0011,
-                mem,
-                spi_intid,
-            ),
-        })
-    }
-
-    pub fn mmio(self: &Arc<Self>) -> Arc<dyn MmioDevice> {
-        Arc::new(VirtioInputMmio {
-            core: self.core.clone(),
-        })
+impl Keyboard {
+    pub fn new(sink: Arc<dyn EventSink>) -> Arc<Self> {
+        Arc::new(Self { sink })
     }
 
     pub fn send_key(&self, linux_keycode: u16, pressed: bool) {
-        self.core.push_events(&[
+        self.sink.push(&[
             InputEvent {
                 ev_type: EV_KEY,
                 code: linux_keycode,

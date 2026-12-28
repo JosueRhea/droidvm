@@ -1,6 +1,5 @@
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
-#import <IOSurface/IOSurface.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
@@ -8,7 +7,7 @@
 typedef void (*DroidVmTouchCallback)(bool down, int32_t x, int32_t y);
 typedef void (*DroidVmKeyCallback)(uint16_t linux_keycode, bool pressed);
 typedef void (*DroidVmCloseCallback)(void);
-typedef void (*DroidVmResizeCallback)(int32_t w, int32_t h);
+typedef void (*DroidVmResizeCallback)(int32_t w, int32_t h, float scale);
 
 static DroidVmTouchCallback g_touch_cb = NULL;
 static DroidVmKeyCallback g_key_cb = NULL;
@@ -16,12 +15,6 @@ static DroidVmCloseCallback g_close_cb = NULL;
 static DroidVmResizeCallback g_resize_cb = NULL;
 static id g_activity_token = nil;
 static NSWindow *g_window = nil;
-static NSView *g_view = nil;
-static CALayer *g_display_layer = nil;
-static IOSurfaceRef g_surfaces[2] = { NULL, NULL };
-static int32_t g_surf_w = 0;
-static int32_t g_surf_h = 0;
-static int g_surf_idx = 0;
 
 // Linux evdev keycodes (linux/input-event-codes.h)
 static uint16_t mac_keycode_to_linux(uint16_t k) {
@@ -105,6 +98,11 @@ static void send_android_tap_key(uint16_t linux_keycode) {
 @implementation DroidVmView
 
 - (BOOL)acceptsFirstResponder {
+    return YES;
+}
+
+// Like Xcode's Simulator: a click on a background window also reaches the device.
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
     return YES;
 }
 
@@ -207,32 +205,50 @@ static void send_android_tap_key(uint16_t linux_keycode) {
 
 @end
 
+void droidvm_window_get_size(int32_t *w, int32_t *h, float *scale) {
+    NSSize sz = g_window.contentView.bounds.size;
+    *w = (int32_t)sz.width;
+    *h = (int32_t)sz.height;
+    *scale = (float)g_window.backingScaleFactor;
+}
+
+static void notify_resize(void) {
+    if (!g_window || !g_resize_cb) return;
+    int32_t w, h;
+    float scale;
+    droidvm_window_get_size(&w, &h, &scale);
+    if (w > 0 && h > 0) g_resize_cb(w, h, scale);
+}
+
 @interface DroidVmWindowDelegate : NSObject <NSWindowDelegate, NSApplicationDelegate>
 @end
 
 @implementation DroidVmWindowDelegate
 
+// The window stays up while Android shuts down; the process exits once the VM has stopped.
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    if (!g_close_cb) return YES;
+    g_close_cb();
+    return NO;
+}
+
 - (void)windowWillClose:(NSNotification *)notification {
-    if (g_close_cb) {
-        g_close_cb();
-    }
     [NSApp stop:nil];
 }
 
+// Logging out or "Quit" from the Dock.
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    if (!g_close_cb) return NSTerminateNow;
+    g_close_cb();
+    return NSTerminateLater;
+}
+
 - (void)windowDidResize:(NSNotification *)notification {
-    NSWindow *w = notification.object;
-    if (w && w.contentView) {
-        NSSize sz = w.contentView.bounds.size;
-        if (g_display_layer) {
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            g_display_layer.frame = CGRectMake(0, 0, sz.width, sz.height);
-            [CATransaction commit];
-        }
-        if (g_resize_cb) {
-            g_resize_cb((int32_t)sz.width, (int32_t)sz.height);
-        }
-    }
+    notify_resize();
+}
+
+- (void)windowDidChangeBackingProperties:(NSNotification *)notification {
+    notify_resize();
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
@@ -245,7 +261,7 @@ static void send_android_tap_key(uint16_t linux_keycode) {
 - (void)actionPower:(id)sender   { send_android_tap_key(116); }
 - (void)actionVolUp:(id)sender   { send_android_tap_key(115); }
 - (void)actionVolDown:(id)sender { send_android_tap_key(114); }
-- (void)actionQuit:(id)sender    { [g_window close]; }
+- (void)actionQuit:(id)sender    { [g_window performClose:nil]; }
 
 @end
 
@@ -298,7 +314,10 @@ void *droidvm_window_create(
         [devItem setSubmenu:devMenu];
         [NSApp setMainMenu:menubar];
 
-        NSRect rect = NSMakeRect(0, 0, win_w, win_h);
+        // Tall or tablet-sized devices start scaled down to fit the screen.
+        NSSize room = NSScreen.mainScreen.visibleFrame.size;
+        CGFloat fit = MIN(1.0, MIN(room.width * 0.95 / win_w, (room.height - 40) * 0.95 / win_h));
+        NSRect rect = NSMakeRect(0, 0, round(win_w * fit), round(win_h * fit));
         NSWindowStyleMask style =
             NSWindowStyleMaskTitled |
             NSWindowStyleMaskClosable |
@@ -317,24 +336,8 @@ void *droidvm_window_create(
         [g_window center];
 
         DroidVmView *view = [[DroidVmView alloc] initWithFrame:rect];
-        // Layer-HOSTING view (setLayer BEFORE setWantsLayer:YES!) so AppKit never
-        // overwrites our Metal-backed IOSurface contents on redraw!
-        CALayer *rootLayer = [CALayer layer];
-        rootLayer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
-        rootLayer.frame = CGRectMake(0, 0, win_w, win_h);
-
-        g_display_layer = [CALayer layer];
-        g_display_layer.frame = CGRectMake(0, 0, win_w, win_h);
-        g_display_layer.contentsGravity = kCAGravityResizeAspect;
-        g_display_layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
-        g_display_layer.opaque = YES;
-        g_display_layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
-        [rootLayer addSublayer:g_display_layer];
-
-        [view setLayer:rootLayer];
         [view setWantsLayer:YES];
         view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        g_view = view;
 
         [g_window setContentView:view];
         [g_window makeFirstResponder:view];
@@ -345,72 +348,8 @@ void *droidvm_window_create(
     }
 }
 
-static IOSurfaceRef create_bgra_iosurface(int32_t w, int32_t h) {
-    size_t bpr = (((size_t)w * 4) + 63) & ~(size_t)63; // 64-byte Apple Silicon Metal alignment
-    size_t alloc_size = bpr * (size_t)h;
-    NSDictionary *props = @{
-        (id)kIOSurfaceWidth: @(w),
-        (id)kIOSurfaceHeight: @(h),
-        (id)kIOSurfaceBytesPerElement: @(4),
-        (id)kIOSurfaceBytesPerRow: @(bpr),
-        (id)kIOSurfaceAllocSize: @(alloc_size),
-        (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
-    };
-    return IOSurfaceCreate((__bridge CFDictionaryRef)props);
-}
-
-void droidvm_window_present_rgba(
-    int32_t w,
-    int32_t h,
-    const uint8_t *rgba_pixels
-) {
-    if (!g_display_layer || !rgba_pixels || w <= 0 || h <= 0) return;
-
-    if (w != g_surf_w || h != g_surf_h || !g_surfaces[0] || !g_surfaces[1]) {
-        if (g_surfaces[0]) CFRelease(g_surfaces[0]);
-        if (g_surfaces[1]) CFRelease(g_surfaces[1]);
-        g_surfaces[0] = create_bgra_iosurface(w, h);
-        g_surfaces[1] = create_bgra_iosurface(w, h);
-        g_surf_w = w;
-        g_surf_h = h;
-    }
-
-    int idx = g_surf_idx;
-    g_surf_idx ^= 1;
-    IOSurfaceRef surf = g_surfaces[idx];
-    if (!surf) return;
-
-    IOSurfaceLock(surf, 0, NULL);
-    uint8_t *dst_base = (uint8_t *)IOSurfaceGetBaseAddress(surf);
-    size_t dst_bpr = IOSurfaceGetBytesPerRow(surf);
-    size_t src_bpr = (size_t)w * 4;
-    if (dst_base) {
-        // Swizzle RGBA8888 -> BGRA8888 (opaque alpha=255) into Metal-backed IOSurface
-        for (int32_t row = 0; row < h; row++) {
-            const uint8_t *s = rgba_pixels + (size_t)row * src_bpr;
-            uint8_t *d = dst_base + (size_t)row * dst_bpr;
-            for (int32_t x = 0; x < w; x++) {
-                d[0] = s[2]; // B
-                d[1] = s[1]; // G
-                d[2] = s[0]; // R
-                d[3] = 0xFF; // A
-                s += 4;
-                d += 4;
-            }
-        }
-    }
-    IOSurfaceUnlock(surf, 0, NULL);
-
-    CFRetain(surf);
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (g_display_layer) {
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            g_display_layer.contents = (__bridge id)surf;
-            [CATransaction commit];
-        }
-        CFRelease(surf);
-    });
+int32_t droidvm_max_fps(void) {
+    return (int32_t)(g_window.screen ?: NSScreen.mainScreen).maximumFramesPerSecond;
 }
 
 void droidvm_window_run_loop(void) {

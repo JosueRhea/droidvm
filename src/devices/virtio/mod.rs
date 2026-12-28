@@ -2,9 +2,14 @@ pub mod blk;
 pub mod console;
 pub mod gpu;
 pub mod input;
+pub mod net;
 pub mod rng;
+pub mod serial;
+pub mod sound;
 pub mod vsock;
+pub mod wifi;
 
+use std::collections::VecDeque;
 use std::sync::atomic::{fence, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -17,6 +22,9 @@ const VIRTIO_MMIO_VERSION: u32 = 2; // Modern VirtIO 1.0+
 const VIRTIO_MMIO_VENDOR: u32 = 0x4456_4d31; // "DVM1"
 
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
+
+const STATUS_FEATURES_OK: u32 = 8;
+const STATUS_DRIVER_OK: u32 = 4;
 
 const VRING_DESC_F_NEXT: u16 = 1;
 const VRING_DESC_F_WRITE: u16 = 2;
@@ -71,6 +79,17 @@ impl VirtQueue {
         self.used_addr = 0;
         self.next_avail = 0;
         self.next_used = 0;
+    }
+
+    /// Lays the queue out the way drivers did before virtio 1.0: one block of pages, starting at `start`.
+    fn place_legacy(&mut self, start: u64, align: u64) {
+        let size = self.size as u64;
+        self.desc_addr = start;
+        self.avail_addr = start + 16 * size;
+        self.used_addr = (self.avail_addr + 6 + 2 * size).next_multiple_of(align.max(4));
+        self.next_avail = 0;
+        self.next_used = 0;
+        self.ready = start != 0;
     }
 
     pub fn pop_avail(&mut self, mem: &GuestMemory) -> Option<u16> {
@@ -130,14 +149,72 @@ impl VirtQueue {
     }
 }
 
+/// Writes bytes one after another into the device-writable parts of a descriptor chain.
+pub struct ChainWriter<'a> {
+    mem: &'a GuestMemory,
+    /// Free pieces: guest address and length.
+    free: VecDeque<(u64, usize)>,
+    pub written: usize,
+}
+
+impl<'a> ChainWriter<'a> {
+    pub fn new(mem: &'a GuestMemory, chain: &[Desc]) -> Self {
+        let free = chain.iter().filter(|d| d.is_write_only()).map(|d| (d.addr, d.len as usize)).collect();
+        Self { mem, free, written: 0 }
+    }
+
+    /// Leaves everything but the last `n` bytes as they are.
+    pub fn skip_to_last(&mut self, n: usize) {
+        let mut skip = self.capacity().saturating_sub(n);
+        while let Some((addr, len)) = self.free.front_mut().filter(|_| skip > 0) {
+            let cut = skip.min(*len);
+            (*addr, *len, skip) = (*addr + cut as u64, *len - cut, skip - cut);
+            if *len == 0 {
+                self.free.pop_front();
+            }
+        }
+    }
+
+    /// Bytes that still fit.
+    pub fn capacity(&self) -> usize {
+        self.free.iter().map(|(_, len)| len).sum()
+    }
+
+    pub fn write(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let Some((addr, len)) = self.free.front_mut() else {
+                return;
+            };
+            let n = data.len().min(*len);
+            let _ = self.mem.write_slice(*addr, &data[..n]);
+            *addr += n as u64;
+            *len -= n;
+            if *len == 0 {
+                self.free.pop_front();
+            }
+            data = &data[n..];
+            self.written += n;
+        }
+    }
+}
+
 pub trait VirtioBackend: Send + Sync {
     fn device_id(&self) -> u32;
     fn features(&self) -> u64;
+    /// Tells the device which of its features the guest uses.
+    fn accept_features(&self, _features: u64) {}
     fn queue_max_sizes(&self) -> &[u16];
     fn read_config(&self, offset: u64, size: usize) -> u64;
     fn write_config(&self, _offset: u64, _size: usize, _val: u64) {}
     /// Process available buffers on `queue_idx`. Returns true if any used buffers were pushed.
     fn process_queue(&self, queue_idx: usize, queue: &mut VirtQueue, mem: &GuestMemory) -> bool;
+    /// The guest starts the device over.
+    fn reset(&self) {}
+    /// Another queue to process after `queue_idx`, for devices whose input on one queue produces
+    /// output on another.
+    fn follow_up_queue(&self, _queue_idx: usize) -> Option<usize> {
+        None
+    }
 }
 
 struct TransportState {
@@ -149,17 +226,22 @@ struct TransportState {
     interrupt_status: u32,
     status: u32,
     irq_asserted: bool,
+    /// Units of the legacy layout.
+    page_size: u64,
+    queue_align: u64,
 }
 
 pub struct VirtioMmioDevice<B: VirtioBackend> {
     backend: B,
     mem: Arc<GuestMemory>,
     spi_intid: u32,
+    /// Speak the protocol of before virtio 1.0, which is all that Linux 3.18 knows.
+    legacy: bool,
     state: Mutex<TransportState>,
 }
 
 impl<B: VirtioBackend> VirtioMmioDevice<B> {
-    pub fn new(backend: B, mem: Arc<GuestMemory>, spi_intid: u32) -> Self {
+    pub fn new(backend: B, mem: Arc<GuestMemory>, spi_intid: u32, legacy: bool) -> Self {
         let queues = backend
             .queue_max_sizes()
             .iter()
@@ -169,6 +251,7 @@ impl<B: VirtioBackend> VirtioMmioDevice<B> {
             backend,
             mem,
             spi_intid,
+            legacy,
             state: Mutex::new(TransportState {
                 dev_feat_sel: 0,
                 drv_feat_sel: 0,
@@ -178,7 +261,33 @@ impl<B: VirtioBackend> VirtioMmioDevice<B> {
                 interrupt_status: 0,
                 status: 0,
                 irq_asserted: false,
+                page_size: 4096,
+                queue_align: 4096,
             }),
+        }
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// Processes a queue because the device, not the guest, has something for it.
+    pub fn kick(&self, queue: usize) {
+        self.run_queues(&mut self.state.lock().unwrap(), queue);
+    }
+
+    fn run_queues(&self, st: &mut TransportState, first: usize) {
+        let mut used = false;
+        let mut next = Some(first);
+        while let Some(i) = next {
+            if let Some(q) = st.queues.get_mut(i) {
+                used |= self.backend.process_queue(i, q, &self.mem);
+            }
+            next = self.backend.follow_up_queue(i);
+        }
+        if used {
+            st.interrupt_status |= 1;
+            self.update_irq(st);
         }
     }
 
@@ -199,11 +308,11 @@ impl<B: VirtioBackend + 'static> MmioDevice for VirtioMmioDevice<B> {
         let st = self.state.lock().unwrap();
         let val: u32 = match offset {
             0x000 => VIRTIO_MMIO_MAGIC,
-            0x004 => VIRTIO_MMIO_VERSION,
+            0x004 => if self.legacy { 1 } else { VIRTIO_MMIO_VERSION },
             0x008 => self.backend.device_id(),
             0x00c => VIRTIO_MMIO_VENDOR,
             0x010 => {
-                let feats = self.backend.features() | VIRTIO_F_VERSION_1;
+                let feats = self.backend.features() | if self.legacy { 0 } else { VIRTIO_F_VERSION_1 };
                 match st.dev_feat_sel {
                     0 => feats as u32,
                     1 => (feats >> 32) as u32,
@@ -215,6 +324,7 @@ impl<B: VirtioBackend + 'static> MmioDevice for VirtioMmioDevice<B> {
                 .get(st.queue_sel)
                 .map(|q| q.max_size as u32)
                 .unwrap_or(0),
+            0x040 => st.queues.get(st.queue_sel).map_or(0, |q| (q.desc_addr / st.page_size) as u32),
             0x044 => st
                 .queues
                 .get(st.queue_sel)
@@ -253,22 +363,21 @@ impl<B: VirtioBackend + 'static> MmioDevice for VirtioMmioDevice<B> {
                     q.size = (v as u16).min(q.max_size);
                 }
             }
+            0x028 if self.legacy && v != 0 => st.page_size = v as u64,
+            0x03c if self.legacy => st.queue_align = v as u64,
+            0x040 if self.legacy => {
+                let (start, align) = (v as u64 * st.page_size, st.queue_align);
+                if let Some(q) = st.queues.get_mut(qsel) {
+                    q.place_legacy(start, align);
+                }
+            }
             0x044 => {
                 if let Some(q) = st.queues.get_mut(qsel) {
                     q.ready = v != 0;
                 }
             }
             0x050 => {
-                let qidx = v as usize;
-                let notified = if let Some(q) = st.queues.get_mut(qidx) {
-                    self.backend.process_queue(qidx, q, &self.mem)
-                } else {
-                    false
-                };
-                if notified {
-                    st.interrupt_status |= 1;
-                    self.update_irq(&mut st);
-                }
+                self.run_queues(&mut st, v as usize);
             }
             0x064 => {
                 st.interrupt_status &= !v;
@@ -276,11 +385,16 @@ impl<B: VirtioBackend + 'static> MmioDevice for VirtioMmioDevice<B> {
             }
             0x070 => {
                 st.status = v;
+                // Older drivers have no way to say that they are done choosing features, only that all is set.
+                if v & if self.legacy { STATUS_DRIVER_OK } else { STATUS_FEATURES_OK } != 0 {
+                    self.backend.accept_features(st.drv_features);
+                }
                 if v == 0 {
                     st.interrupt_status = 0;
                     for q in &mut st.queues {
                         q.reset();
                     }
+                    self.backend.reset();
                     self.update_irq(&mut st);
                 }
             }
@@ -316,5 +430,20 @@ impl<B: VirtioBackend + 'static> MmioDevice for VirtioMmioDevice<B> {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_queues_are_one_block_of_pages() {
+        let mut q = VirtQueue::new(128);
+        q.place_legacy(0x4000_0000, 4096);
+        assert_eq!((q.avail_addr, q.used_addr), (0x4000_0800, 0x4000_1000));
+        assert!(q.ready);
+        q.place_legacy(0, 4096);
+        assert!(!q.ready);
     }
 }

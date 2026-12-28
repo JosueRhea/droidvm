@@ -1,5 +1,6 @@
 use std::fs::{self, File};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -15,9 +16,10 @@ fn find_mke2fs() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
-fn cache_dir() -> io::Result<PathBuf> {
+/// `~/.cache/droidvm/<name>`, created if missing.
+pub fn cache_dir(name: &str) -> io::Result<PathBuf> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    let dir = PathBuf::from(home).join(".cache/droidvm/templates");
+    let dir = PathBuf::from(home).join(".cache/droidvm").join(name);
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -30,7 +32,9 @@ pub fn provision_ext4_disk(
     features: &str,
     dst: &Path,
 ) -> io::Result<()> {
-    let tpl_dir = cache_dir()?;
+    let tpl_dir = cache_dir("templates")?;
+    // Every Android version gets its own format.
+    let name = [name, features].join("-").replace([',', '^'], "-");
     let tpl = tpl_dir.join(format!("{name}-{size_mb}m.ext4"));
 
     if !tpl.exists() {
@@ -76,3 +80,19 @@ pub fn provision_ext4_disk(
     }
     apfs_clone_disk(&tpl, dst)
 }
+/// Where a file first says `what`.
+pub fn find(file: &File, what: &[u8]) -> Option<u64> {
+    let len = file.metadata().ok()?.len() as usize;
+    // SAFETY: only read. SDK images do not change while in use.
+    let map = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, file.as_raw_fd(), 0) };
+    if map == libc::MAP_FAILED {
+        return None;
+    }
+    // SAFETY: `map` is `len` bytes, unmapped only below.
+    unsafe {
+        let found = libc::memmem(map, len, what.as_ptr().cast(), what.len());
+        libc::munmap(map, len);
+        (!found.is_null()).then(|| found as u64 - map as u64)
+    }
+}
+

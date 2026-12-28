@@ -5,10 +5,14 @@ edition = "2021"
 description = "Fast native macOS Apple Silicon Android Emulator VMM using Hypervisor.framework + in-kernel GICv3"
 
 [dependencies]
+bytes = "1"
 clap = { version = "4", features = ["derive"] }
 flate2 = "1"
+h2 = "0.4"
+http = "1"
 libc = "0.2"
 thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 
 [profile.release]
 opt-level = 3

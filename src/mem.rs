@@ -2,7 +2,9 @@ use std::ffi::c_void;
 use std::io;
 use std::ptr;
 
-/// Guest RAM backed by anonymous demand-paged `mmap`.
+use crate::hv::sys;
+
+/// Guest RAM backed by anonymous demand-paged memory from `hv_vm_allocate`.
 /// Physical host pages are only faulted in when the guest touches them.
 pub struct GuestMemory {
     base_ipa: u64,
@@ -17,18 +19,12 @@ impl GuestMemory {
     pub fn allocate(base_ipa: u64, size: usize) -> io::Result<Self> {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
         let aligned_size = (size + page - 1) & !(page - 1);
-        let ptr = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                aligned_size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
+        // Not mmap: macOS charges mmap'd guest RAM to the process twice (once for our mapping, once
+        // for the guest's), doubling the reported footprint and memory-pressure ranking.
+        let mut ptr = ptr::null_mut();
+        let rc = unsafe { sys::hv_vm_allocate(&mut ptr, aligned_size, 0) };
+        if rc != 0 {
+            return Err(io::Error::other(format!("hv_vm_allocate failed: 0x{rc:x}")));
         }
         Ok(Self {
             base_ipa,
@@ -76,6 +72,18 @@ impl GuestMemory {
         Some(())
     }
 
+    /// Appends guest memory to `out`. Adds nothing if any of it is outside.
+    pub fn append_to(&self, gpa: u64, len: usize, out: &mut Vec<u8>) {
+        if let Some(src) = self.gpa_to_host(gpa, len) {
+            // SAFETY: the range lies inside guest RAM, and `out` is ours.
+            unsafe {
+                out.reserve(len);
+                ptr::copy_nonoverlapping(src, out.as_mut_ptr().add(out.len()), len);
+                out.set_len(out.len() + len);
+            }
+        }
+    }
+
     pub fn read_u16_le(&self, gpa: u64) -> Option<u16> {
         let mut buf = [0u8; 2];
         self.read_slice(gpa, &mut buf)?;
@@ -106,7 +114,7 @@ impl GuestMemory {
 impl Drop for GuestMemory {
     fn drop(&mut self) {
         unsafe {
-            libc::munmap(self.ptr as *mut c_void, self.size);
+            sys::hv_vm_deallocate(self.ptr as *mut c_void, self.size);
         }
     }
 }

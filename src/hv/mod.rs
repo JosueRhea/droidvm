@@ -135,6 +135,14 @@ impl Vm {
                     sys::hv_gic_config_set_redistributor_base(cfg, redist_base),
                 )?;
                 check("hv_gic_create", sys::hv_gic_create(cfg))?;
+                // Firmware normally hands every interrupt to the kernel (group 1) before it starts.
+                // Kernels before 4.7 count on that and never get one otherwise.
+                for bank in 1..(spi_base + spi_count).div_ceil(32) as u16 {
+                    check(
+                        "hv_gic_set_distributor_reg",
+                        sys::hv_gic_set_distributor_reg(GIC_IGROUPR + bank * 4, 0xffff_ffff),
+                    )?;
+                }
                 Ok(())
             })();
             sys::os_release(cfg);
@@ -203,6 +211,10 @@ pub fn force_exit_vcpus(ids: &mut [sys::hv_vcpu_t]) -> Result<()> {
     }
 }
 
+/// `GICD_IGROUPR<n>` / `GICR_IGROUPR0`: which interrupts belong to the kernel rather than to firmware.
+const GIC_IGROUPR: u16 = 0x0080;
+const GICR_SGI_FRAME: u32 = 0x1_0000;
+
 pub struct Vcpu {
     id: sys::hv_vcpu_t,
     exit_ptr: *const sys::hv_vcpu_exit_t,
@@ -259,6 +271,17 @@ impl Vcpu {
             return Ok(()); // XZR
         }
         self.set_reg(sys::HV_REG_X0 + idx, val)
+    }
+
+    /// Hand this CPU's own interrupts (timers, CPU-to-CPU) to the kernel, as firmware would.
+    pub fn release_private_interrupts(&self) -> Result<()> {
+        let reg = GICR_SGI_FRAME + GIC_IGROUPR as u32;
+        unsafe {
+            check(
+                "hv_gic_set_redistributor_reg",
+                sys::hv_gic_set_redistributor_reg(self.id, reg, 0xffff_ffff),
+            )
+        }
     }
 
     #[allow(dead_code)]

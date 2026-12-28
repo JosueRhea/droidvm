@@ -1,9 +1,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use crate::devices::MmioDevice;
-use crate::devices::virtio::{VirtQueue, VIRTIO_F_VERSION_1};
+use crate::devices::virtio::{ChainWriter, VirtQueue, VIRTIO_F_VERSION_1};
 use crate::hv;
 use crate::mem::GuestMemory;
 
@@ -31,7 +31,8 @@ pub const VIRTIO_VSOCK_OP_CREDIT_REQUEST: u16 = 7;
 
 pub const VSOCK_HDR_LEN: usize = 44;
 const HOST_BUF_ALLOC: u32 = 256 * 1024;
-const MAX_CHUNK_SIZE: usize = 32 * 1024;
+/// `send_blocking` waits while a stream has more than this queued for the guest.
+const MAX_QUEUED: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct VsockHdr {
@@ -97,13 +98,9 @@ pub trait VsockConnectionHandler: Send + Sync {
 
 /// Listener for guest-initiated connections to a host vsock port (e.g., port 5000).
 pub trait VsockHostListener: Send + Sync {
-    fn on_accept(&self, key: ConnKey) -> Option<Arc<dyn VsockConnectionHandler>>;
+    fn on_accept(&self, key: ConnKey, tx: &VsockSender) -> Option<Arc<dyn VsockConnectionHandler>>;
 }
 
-struct PendingPacket {
-    hdr: VsockHdr,
-    payload: Vec<u8>,
-}
 
 struct ConnState {
     handler: Arc<dyn VsockConnectionHandler>,
@@ -113,9 +110,51 @@ struct ConnState {
     tx_cnt: u32,
     peer_buf_alloc: u32,
     peer_fwd_cnt: u32,
-    /// Buffered outbound bytes waiting for peer credit.
+    /// Outbound bytes waiting for guest credit and guest buffers.
     pending_out: VecDeque<u8>,
+    /// Both ends have agreed to the connection, so data may flow.
+    established: bool,
+    /// A credit request is on its way; one is enough until the guest answers.
+    credit_asked: bool,
+    /// The host is done sending. The guest is told once `pending_out` is empty.
     closed: bool,
+    shutdown_sent: bool,
+}
+
+impl ConnState {
+    fn new(handler: Arc<dyn VsockConnectionHandler>, established: bool) -> Self {
+        Self {
+            handler,
+            fwd_cnt: 0,
+            tx_cnt: 0,
+            peer_buf_alloc: 65536,
+            peer_fwd_cnt: 0,
+            pending_out: VecDeque::new(),
+            established,
+            credit_asked: false,
+            closed: false,
+            shutdown_sent: false,
+        }
+    }
+
+    fn update_credit(&mut self, hdr: &VsockHdr) {
+        self.peer_buf_alloc = hdr.buf_alloc.max(4096);
+        self.peer_fwd_cnt = hdr.fwd_cnt;
+        self.credit_asked = false;
+    }
+
+    fn in_flight(&self) -> u32 {
+        self.tx_cnt.wrapping_sub(self.peer_fwd_cnt)
+    }
+
+    /// How many bytes may be sent right now.
+    fn sendable(&self) -> usize {
+        if !self.established {
+            return 0;
+        }
+        let credit = self.peer_buf_alloc.saturating_sub(self.in_flight()) as usize;
+        self.pending_out.len().min(credit)
+    }
 }
 
 struct VsockInner {
@@ -129,8 +168,8 @@ struct VsockInner {
     status: u32,
     irq_asserted: bool,
 
-    // Pending packets to deliver to guest RX queue (queue 0)
-    rx_queue: VecDeque<PendingPacket>,
+    // Packets without payload for the guest's RX queue (queue 0). They go ahead of stream data.
+    rx_queue: VecDeque<VsockHdr>,
 
     // Active connections & host port listeners
     conns: HashMap<ConnKey, ConnState>,
@@ -149,7 +188,23 @@ impl VsockSender {
         self.dev.send_data(key, data);
     }
 
-    /// Gracefully shut down / reset a vsock stream.
+    /// Like `send`, but drops the data and returns false if more than `most` bytes are still waiting for the guest.
+    pub fn send_unless_behind(&self, key: ConnKey, data: &[u8], most: usize) -> bool {
+        let behind = self.dev.inner.lock().unwrap().conns.get(&key).is_none_or(|c| c.pending_out.len() > most);
+        if !behind {
+            self.dev.send_data(key, data);
+        }
+        !behind
+    }
+
+    /// Like `send`, but waits while the guest is far behind. Never call it from a connection handler: those run on
+    /// the vCPU thread that has to make the room.
+    pub fn send_blocking(&self, key: ConnKey, data: &[u8]) {
+        self.dev.wait_for_room(key);
+        self.dev.send_data(key, data);
+    }
+
+    /// Ends a vsock stream after everything queued on it has been delivered.
     pub fn close(&self, key: ConnKey) {
         self.dev.close_conn(key);
     }
@@ -171,6 +226,8 @@ pub struct VirtioVsock {
     debug: AtomicBool,
     next_ephemeral_port: AtomicU32,
     inner: Mutex<VsockInner>,
+    /// Signalled when queued stream data shrinks or a connection goes away.
+    room: Condvar,
 }
 
 impl VirtioVsock {
@@ -194,7 +251,23 @@ impl VirtioVsock {
                 conns: HashMap::new(),
                 listeners: HashMap::new(),
             }),
+            room: Condvar::new(),
         })
+    }
+
+    fn header(&self, key: ConnKey, op: u16, len: u32, fwd_cnt: u32) -> VsockHdr {
+        VsockHdr {
+            src_cid: VMADDR_CID_HOST,
+            dst_cid: self.guest_cid,
+            src_port: key.host_port,
+            dst_port: key.guest_port,
+            len,
+            sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+            op,
+            flags: if op == VIRTIO_VSOCK_OP_SHUTDOWN { 3 } else { 0 }, // RCV | SEND
+            buf_alloc: HOST_BUF_ALLOC,
+            fwd_cnt,
+        }
     }
 
     pub fn sender(self: &Arc<Self>) -> VsockSender {
@@ -216,34 +289,8 @@ impl VirtioVsock {
             guest_port,
         };
         let mut st = self.inner.lock().unwrap();
-        st.conns.insert(
-            key,
-            ConnState {
-                handler,
-                fwd_cnt: 0,
-                tx_cnt: 0,
-                peer_buf_alloc: 65536,
-                peer_fwd_cnt: 0,
-                pending_out: VecDeque::new(),
-                closed: false,
-            },
-        );
-        let req = VsockHdr {
-            src_cid: VMADDR_CID_HOST,
-            dst_cid: self.guest_cid,
-            src_port: host_port,
-            dst_port: guest_port,
-            len: 0,
-            sock_type: VIRTIO_VSOCK_TYPE_STREAM,
-            op: VIRTIO_VSOCK_OP_REQUEST,
-            flags: 0,
-            buf_alloc: HOST_BUF_ALLOC,
-            fwd_cnt: 0,
-        };
-        st.rx_queue.push_back(PendingPacket {
-            hdr: req,
-            payload: Vec::new(),
-        });
+        st.conns.insert(key, ConnState::new(handler, false));
+        st.rx_queue.push_back(self.header(key, VIRTIO_VSOCK_OP_REQUEST, 0, 0));
         self.flush_rx_locked(&mut st);
         key
     }
@@ -253,93 +300,49 @@ impl VirtioVsock {
             return;
         }
         let mut st = self.inner.lock().unwrap();
-        if let Some(conn) = st.conns.get_mut(&key) {
-            if conn.closed {
-                return;
-            }
-            conn.pending_out.extend(data);
-        } else {
-            return;
+        match st.conns.get_mut(&key) {
+            Some(conn) if !conn.closed => conn.pending_out.extend(data),
+            _ => return,
         }
-        self.drain_conn_outbound_locked(&mut st, key);
         self.flush_rx_locked(&mut st);
+    }
+
+    fn wait_for_room(&self, key: ConnKey) {
+        let st = self.inner.lock().unwrap();
+        let full = |st: &mut VsockInner| {
+            st.conns.get(&key).is_some_and(|c| !c.closed && c.pending_out.len() > MAX_QUEUED)
+        };
+        drop(self.room.wait_while(st, full).unwrap());
     }
 
     pub fn close_conn(&self, key: ConnKey) {
         let mut st = self.inner.lock().unwrap();
-        let fwd_cnt = match st.conns.get_mut(&key) {
-            Some(c) if !c.closed => {
-                c.closed = true;
-                c.fwd_cnt
+        match st.conns.get_mut(&key) {
+            Some(c) if c.established => c.closed = true,
+            Some(_) => {
+                // The guest never answered the request; take it back.
+                st.conns.remove(&key);
+                st.rx_queue.push_back(self.header(key, VIRTIO_VSOCK_OP_RST, 0, 0));
             }
-            _ => return,
-        };
-        let hdr = VsockHdr {
-            src_cid: VMADDR_CID_HOST,
-            dst_cid: self.guest_cid,
-            src_port: key.host_port,
-            dst_port: key.guest_port,
-            len: 0,
-            sock_type: VIRTIO_VSOCK_TYPE_STREAM,
-            op: VIRTIO_VSOCK_OP_SHUTDOWN,
-            flags: 3, // RCV | SEND
-            buf_alloc: HOST_BUF_ALLOC,
-            fwd_cnt,
-        };
-        st.rx_queue.push_back(PendingPacket {
-            hdr,
-            payload: Vec::new(),
-        });
+            None => return,
+        }
         self.flush_rx_locked(&mut st);
     }
 
-    fn drain_conn_outbound_locked(&self, st: &mut VsockInner, key: ConnKey) {
-        let mut packets = Vec::new();
-        if let Some(conn) = st.conns.get_mut(&key) {
-            while !conn.pending_out.is_empty() {
-                let in_flight = conn.tx_cnt.wrapping_sub(conn.peer_fwd_cnt);
-                let avail = conn.peer_buf_alloc.saturating_sub(in_flight) as usize;
-                if avail == 0 {
-                    // Ask guest for a credit update
-                    packets.push(PendingPacket {
-                        hdr: VsockHdr {
-                            src_cid: VMADDR_CID_HOST,
-                            dst_cid: self.guest_cid,
-                            src_port: key.host_port,
-                            dst_port: key.guest_port,
-                            len: 0,
-                            sock_type: VIRTIO_VSOCK_TYPE_STREAM,
-                            op: VIRTIO_VSOCK_OP_CREDIT_REQUEST,
-                            flags: 0,
-                            buf_alloc: HOST_BUF_ALLOC,
-                            fwd_cnt: conn.fwd_cnt,
-                        },
-                        payload: Vec::new(),
-                    });
-                    break;
-                }
-                let take = conn.pending_out.len().min(avail).min(MAX_CHUNK_SIZE);
-                let payload: Vec<u8> = conn.pending_out.drain(..take).collect();
-                conn.tx_cnt = conn.tx_cnt.wrapping_add(take as u32);
-                packets.push(PendingPacket {
-                    hdr: VsockHdr {
-                        src_cid: VMADDR_CID_HOST,
-                        dst_cid: self.guest_cid,
-                        src_port: key.host_port,
-                        dst_port: key.guest_port,
-                        len: take as u32,
-                        sock_type: VIRTIO_VSOCK_TYPE_STREAM,
-                        op: VIRTIO_VSOCK_OP_RW,
-                        flags: 0,
-                        buf_alloc: HOST_BUF_ALLOC,
-                        fwd_cnt: conn.fwd_cnt,
-                    },
-                    payload,
-                });
-            }
-        }
-        for pkt in packets {
-            st.rx_queue.push_back(pkt);
+    /// Queues what each connection needs besides data: a request for credit when it is stuck, and the shutdown once
+    /// everything has been sent.
+    fn queue_control_locked(&self, st: &mut VsockInner) {
+        for (key, conn) in st.conns.iter_mut().filter(|(_, c)| c.established) {
+            let op = if conn.pending_out.is_empty() && conn.closed && !conn.shutdown_sent {
+                conn.shutdown_sent = true;
+                VIRTIO_VSOCK_OP_SHUTDOWN
+            } else if !conn.pending_out.is_empty() && conn.sendable() == 0 && !conn.credit_asked {
+                conn.credit_asked = true;
+                VIRTIO_VSOCK_OP_CREDIT_REQUEST
+            } else {
+                continue;
+            };
+            st.rx_queue.push_back(self.header(*key, op, 0, conn.fwd_cnt));
         }
     }
 
@@ -351,51 +354,63 @@ impl VirtioVsock {
         }
     }
 
-    /// Push queued host->guest packets into VirtIO RX queue 0 and raise SPI if needed.
+    /// Moves queued packets and stream data into the guest's RX buffers and raises the interrupt if any were used.
+    ///
+    /// Each packet has to fit the buffer it lands in. Linux posts buffers of about 4 KB, so the size of a data
+    /// packet is decided here, by the buffer, and not when the data is queued.
     fn flush_rx_locked(&self, st: &mut VsockInner) {
         let mut pushed_any = false;
-        while !st.rx_queue.is_empty() {
+        let mut moved_data = false;
+        loop {
+            self.queue_control_locked(st);
+            let stream = if st.rx_queue.is_empty() {
+                // The stream with the least on its way goes first, so a big transfer cannot starve the others.
+                let ready = st.conns.iter().filter(|(_, c)| c.sendable() > 0);
+                match ready.min_by_key(|(_, c)| c.in_flight()) {
+                    Some((key, _)) => Some(*key),
+                    None => break,
+                }
+            } else {
+                None
+            };
+
             let Some(head) = st.queues[0].pop_avail(&self.mem) else {
                 break;
             };
-            let Some(chain) = st.queues[0].read_chain(&self.mem, head) else {
-                break;
-            };
-            let pkt = st.rx_queue.pop_front().unwrap();
-            let hdr_bytes = pkt.hdr.to_bytes();
-
-            // Write 44-byte header + payload across the guest's write-only descriptor chain
-            let mut src_off = 0usize;
-            let total_len = VSOCK_HDR_LEN + pkt.payload.len();
-            for d in &chain {
-                if !d.is_write_only() || src_off >= total_len {
-                    continue;
-                }
-                let cap = d.len as usize;
-                let mut written_here = 0usize;
-                if src_off < VSOCK_HDR_LEN {
-                    let n = (VSOCK_HDR_LEN - src_off).min(cap);
-                    let _ = self
-                        .mem
-                        .write_slice(d.addr, &hdr_bytes[src_off..src_off + n]);
-                    src_off += n;
-                    written_here += n;
-                }
-                if src_off >= VSOCK_HDR_LEN && written_here < cap && src_off < total_len {
-                    let p_off = src_off - VSOCK_HDR_LEN;
-                    let n = (pkt.payload.len() - p_off).min(cap - written_here);
-                    let _ = self.mem.write_slice(
-                        d.addr + written_here as u64,
-                        &pkt.payload[p_off..p_off + n],
-                    );
-                    src_off += n;
-                }
+            let chain = st.queues[0].read_chain(&self.mem, head).unwrap_or_default();
+            let mut out = ChainWriter::new(&self.mem, &chain);
+            pushed_any = true;
+            if out.capacity() <= VSOCK_HDR_LEN {
+                // Useless buffer: hand it back empty.
+                let _ = st.queues[0].push_used(&self.mem, head, 0);
+                continue;
             }
 
-            let _ = st.queues[0].push_used(&self.mem, head, src_off as u32);
-            pushed_any = true;
+            match stream {
+                None => {
+                    let hdr = st.rx_queue.pop_front().expect("checked above");
+                    out.write(&hdr.to_bytes());
+                }
+                Some(key) => {
+                    let conn = st.conns.get_mut(&key).expect("picked above");
+                    let len = conn.sendable().min(out.capacity() - VSOCK_HDR_LEN);
+                    out.write(&self.header(key, VIRTIO_VSOCK_OP_RW, len as u32, conn.fwd_cnt).to_bytes());
+                    let (a, b) = conn.pending_out.as_slices();
+                    let from_a = len.min(a.len());
+                    out.write(&a[..from_a]);
+                    out.write(&b[..len - from_a]);
+                    conn.pending_out.drain(..len);
+                    conn.tx_cnt = conn.tx_cnt.wrapping_add(len as u32);
+                    moved_data = true;
+                }
+            }
+            let written = out.written as u32;
+            let _ = st.queues[0].push_used(&self.mem, head, written);
         }
 
+        if moved_data {
+            self.room.notify_all();
+        }
         if pushed_any {
             st.interrupt_status |= 1;
             self.update_irq_locked(st);
@@ -461,64 +476,26 @@ impl VirtioVsock {
                         let handler_opt = st
                             .listeners
                             .get(&hdr.dst_port)
-                            .and_then(|l| l.on_accept(key));
+                            .and_then(|l| l.on_accept(key, &self.sender()));
                         if let Some(handler) = handler_opt {
-                            st.conns.insert(
-                                key,
-                                ConnState {
-                                    handler: handler.clone(),
-                                    fwd_cnt: 0,
-                                    tx_cnt: 0,
-                                    peer_buf_alloc: hdr.buf_alloc.max(4096),
-                                    peer_fwd_cnt: hdr.fwd_cnt,
-                                    pending_out: VecDeque::new(),
-                                    closed: false,
-                                },
-                            );
-                            st.rx_queue.push_back(PendingPacket {
-                                hdr: VsockHdr {
-                                    src_cid: VMADDR_CID_HOST,
-                                    dst_cid: self.guest_cid,
-                                    src_port: key.host_port,
-                                    dst_port: key.guest_port,
-                                    len: 0,
-                                    sock_type: VIRTIO_VSOCK_TYPE_STREAM,
-                                    op: VIRTIO_VSOCK_OP_RESPONSE,
-                                    flags: 0,
-                                    buf_alloc: HOST_BUF_ALLOC,
-                                    fwd_cnt: 0,
-                                },
-                                payload: Vec::new(),
-                            });
+                            let mut conn = ConnState::new(handler.clone(), true);
+                            conn.update_credit(&hdr);
+                            st.conns.insert(key, conn);
+                            st.rx_queue.push_back(self.header(key, VIRTIO_VSOCK_OP_RESPONSE, 0, 0));
                             events.push(Event::Connected(key, handler));
                         } else {
                             // Refuse connection (e.g. kVsockPingPort expects RST!)
-                            st.rx_queue.push_back(PendingPacket {
-                                hdr: VsockHdr {
-                                    src_cid: VMADDR_CID_HOST,
-                                    dst_cid: self.guest_cid,
-                                    src_port: key.host_port,
-                                    dst_port: key.guest_port,
-                                    len: 0,
-                                    sock_type: VIRTIO_VSOCK_TYPE_STREAM,
-                                    op: VIRTIO_VSOCK_OP_RST,
-                                    flags: 0,
-                                    buf_alloc: HOST_BUF_ALLOC,
-                                    fwd_cnt: 0,
-                                },
-                                payload: Vec::new(),
-                            });
+                            st.rx_queue.push_back(self.header(key, VIRTIO_VSOCK_OP_RST, 0, 0));
                         }
                     }
                     VIRTIO_VSOCK_OP_RESPONSE => {
                         let mut connected_handler = None;
                         if let Some(conn) = st.conns.get_mut(&key) {
-                            conn.peer_buf_alloc = hdr.buf_alloc.max(4096);
-                            conn.peer_fwd_cnt = hdr.fwd_cnt;
+                            conn.update_credit(&hdr);
+                            conn.established = true;
                             connected_handler = Some(conn.handler.clone());
                         }
                         if let Some(h) = connected_handler {
-                            self.drain_conn_outbound_locked(&mut st, key);
                             events.push(Event::Connected(key, h));
                         }
                     }
@@ -526,26 +503,11 @@ impl VirtioVsock {
                         let mut data_handler = None;
                         let mut credit_pkt = None;
                         if let Some(conn) = st.conns.get_mut(&key) {
-                            conn.peer_buf_alloc = hdr.buf_alloc.max(4096);
-                            conn.peer_fwd_cnt = hdr.fwd_cnt;
+                            conn.update_credit(&hdr);
                             conn.fwd_cnt = conn.fwd_cnt.wrapping_add(payload_len as u32);
                             data_handler = Some(conn.handler.clone());
                             // Proactively replenish guest's send credit
-                            credit_pkt = Some(PendingPacket {
-                                hdr: VsockHdr {
-                                    src_cid: VMADDR_CID_HOST,
-                                    dst_cid: self.guest_cid,
-                                    src_port: key.host_port,
-                                    dst_port: key.guest_port,
-                                    len: 0,
-                                    sock_type: VIRTIO_VSOCK_TYPE_STREAM,
-                                    op: VIRTIO_VSOCK_OP_CREDIT_UPDATE,
-                                    flags: 0,
-                                    buf_alloc: HOST_BUF_ALLOC,
-                                    fwd_cnt: conn.fwd_cnt,
-                                },
-                                payload: Vec::new(),
-                            });
+                            credit_pkt = Some(self.header(key, VIRTIO_VSOCK_OP_CREDIT_UPDATE, 0, conn.fwd_cnt));
                         }
                         if let Some(pkt) = credit_pkt {
                             st.rx_queue.push_back(pkt);
@@ -556,48 +518,18 @@ impl VirtioVsock {
                     }
                     VIRTIO_VSOCK_OP_CREDIT_UPDATE => {
                         if let Some(conn) = st.conns.get_mut(&key) {
-                            conn.peer_buf_alloc = hdr.buf_alloc.max(4096);
-                            conn.peer_fwd_cnt = hdr.fwd_cnt;
+                            conn.update_credit(&hdr);
                         }
-                        self.drain_conn_outbound_locked(&mut st, key);
                     }
                     VIRTIO_VSOCK_OP_CREDIT_REQUEST => {
                         if let Some(conn) = st.conns.get(&key) {
                             let fwd = conn.fwd_cnt;
-                            st.rx_queue.push_back(PendingPacket {
-                                hdr: VsockHdr {
-                                    src_cid: VMADDR_CID_HOST,
-                                    dst_cid: self.guest_cid,
-                                    src_port: key.host_port,
-                                    dst_port: key.guest_port,
-                                    len: 0,
-                                    sock_type: VIRTIO_VSOCK_TYPE_STREAM,
-                                    op: VIRTIO_VSOCK_OP_CREDIT_UPDATE,
-                                    flags: 0,
-                                    buf_alloc: HOST_BUF_ALLOC,
-                                    fwd_cnt: fwd,
-                                },
-                                payload: Vec::new(),
-                            });
+                            st.rx_queue.push_back(self.header(key, VIRTIO_VSOCK_OP_CREDIT_UPDATE, 0, fwd));
                         }
                     }
                     VIRTIO_VSOCK_OP_SHUTDOWN => {
                         if let Some(conn) = st.conns.remove(&key) {
-                            st.rx_queue.push_back(PendingPacket {
-                                hdr: VsockHdr {
-                                    src_cid: VMADDR_CID_HOST,
-                                    dst_cid: self.guest_cid,
-                                    src_port: key.host_port,
-                                    dst_port: key.guest_port,
-                                    len: 0,
-                                    sock_type: VIRTIO_VSOCK_TYPE_STREAM,
-                                    op: VIRTIO_VSOCK_OP_RST,
-                                    flags: 0,
-                                    buf_alloc: HOST_BUF_ALLOC,
-                                    fwd_cnt: conn.fwd_cnt,
-                                },
-                                payload: Vec::new(),
-                            });
+                            st.rx_queue.push_back(self.header(key, VIRTIO_VSOCK_OP_RST, 0, conn.fwd_cnt));
                             events.push(Event::Closed(key, conn.handler));
                         }
                     }
@@ -615,6 +547,9 @@ impl VirtioVsock {
                 self.update_irq_locked(&mut st);
             }
             self.flush_rx_locked(&mut st);
+            if events.iter().any(|e| matches!(e, Event::Closed(..))) {
+                self.room.notify_all();
+            }
         }
 
         // Dispatch callbacks outside mutex
@@ -738,8 +673,14 @@ impl MmioDevice for VirtioVsockMmio {
                         q.reset();
                     }
                     st.rx_queue.clear();
-                    st.conns.clear();
                     self.dev.update_irq_locked(&mut st);
+                    // The guest went away, so tell the host side of every connection.
+                    let conns = std::mem::take(&mut st.conns);
+                    drop(st);
+                    self.dev.room.notify_all();
+                    for (key, conn) in conns {
+                        conn.handler.on_close(key);
+                    }
                 }
             }
             0x080 => {
@@ -774,5 +715,126 @@ impl MmioDevice for VirtioVsockMmio {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: u64 = 0x4000_0000;
+    const BUF: usize = 4096;
+    const RING: u16 = 8;
+
+    struct Quiet;
+    impl VsockConnectionHandler for Quiet {
+        fn on_data(&self, _: ConnKey, _: &[u8], _: &VsockSender) {}
+        fn on_close(&self, _: ConnKey) {}
+    }
+
+    /// A guest that posts 4 KB receive buffers, like Linux.
+    struct Guest {
+        dev: Arc<VirtioVsock>,
+        avail: u16,
+        used: u16,
+    }
+
+    impl Guest {
+        fn new() -> Self {
+            let mem = Arc::new(GuestMemory::allocate(BASE, 1 << 20).unwrap());
+            let dev = VirtioVsock::new(GUEST_CID, mem.clone(), 0, false);
+            for i in 0..RING as u64 {
+                mem.write_slice(BASE + i * 16, &(BASE + 0x10000 + i * BUF as u64).to_le_bytes()).unwrap();
+                mem.write_u32_le(BASE + i * 16 + 8, BUF as u32).unwrap();
+                mem.write_u16_le(BASE + i * 16 + 12, 2).unwrap(); // device-writable
+                mem.write_u16_le(BASE + 0x1004 + i * 2, i as u16).unwrap();
+            }
+            let q = &mut dev.inner.lock().unwrap().queues[0];
+            (q.size, q.ready) = (RING, true);
+            (q.desc_addr, q.avail_addr, q.used_addr) = (BASE, BASE + 0x1000, BASE + 0x2000);
+            Self { dev: dev.clone(), avail: 0, used: 0 }
+        }
+
+        /// Gives the device all buffers and returns the packets it fills them with.
+        fn receive(&mut self) -> Vec<(VsockHdr, Vec<u8>)> {
+            let mem = &self.dev.mem;
+            self.avail = self.used.wrapping_add(RING);
+            mem.write_u16_le(BASE + 0x1002, self.avail).unwrap();
+            self.dev.flush_rx_locked(&mut self.dev.inner.lock().unwrap());
+            let mut packets = Vec::new();
+            while self.used != mem.read_u16_le(BASE + 0x2002).unwrap() {
+                let elem = BASE + 0x2004 + (self.used % RING) as u64 * 8;
+                let id = mem.read_u32_le(elem).unwrap() as u64;
+                let mut raw = vec![0; mem.read_u32_le(elem + 4).unwrap() as usize];
+                mem.read_slice(BASE + 0x10000 + id * BUF as u64, &mut raw).unwrap();
+                let hdr = VsockHdr::from_bytes(&raw).unwrap();
+                assert_eq!(hdr.len as usize, raw.len() - VSOCK_HDR_LEN, "a packet was cut short");
+                packets.push((hdr, raw.split_off(VSOCK_HDR_LEN)));
+                self.used = self.used.wrapping_add(1);
+            }
+            packets
+        }
+
+        /// What the guest's answer to a request does.
+        fn accept(&self, key: ConnKey, buf_alloc: u32) {
+            let mut st = self.dev.inner.lock().unwrap();
+            let conn = st.conns.get_mut(&key).unwrap();
+            conn.peer_buf_alloc = buf_alloc;
+            conn.established = true;
+        }
+
+        fn credit(&self, key: ConnKey, read: u32) {
+            let mut st = self.dev.inner.lock().unwrap();
+            let conn = st.conns.get_mut(&key).unwrap();
+            conn.peer_fwd_cnt = read;
+            conn.credit_asked = false;
+        }
+    }
+
+    #[test]
+    fn large_sends_arrive_whole_and_before_the_shutdown() {
+        let mut guest = Guest::new();
+        let tx = guest.dev.sender();
+        let key = tx.connect_guest(5555, Arc::new(Quiet));
+        assert_eq!(guest.receive()[0].0.op, VIRTIO_VSOCK_OP_REQUEST);
+
+        let sent: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        guest.accept(key, 64 * 1024);
+        tx.send(key, &sent);
+        tx.close(key);
+
+        let (mut got, mut asked, mut ended) = (Vec::new(), 0, false);
+        for _ in 0..200 {
+            for (hdr, data) in guest.receive() {
+                match hdr.op {
+                    VIRTIO_VSOCK_OP_RW => {
+                        assert!(!ended);
+                        got.extend(data);
+                    }
+                    VIRTIO_VSOCK_OP_CREDIT_REQUEST => {
+                        asked += 1;
+                        assert_eq!(got.len() % (64 * 1024), 0, "asked while credit was left");
+                        guest.credit(key, got.len() as u32);
+                    }
+                    VIRTIO_VSOCK_OP_SHUTDOWN => ended = true,
+                    op => panic!("unexpected op {op}"),
+                }
+            }
+        }
+        assert!(got == sent, "got {} of {} bytes", got.len(), sent.len());
+        assert!(ended);
+        assert_eq!(asked, 4);
+    }
+
+    #[test]
+    fn an_unanswered_connection_is_taken_back() {
+        let mut guest = Guest::new();
+        let tx = guest.dev.sender();
+        let key = tx.connect_guest(5555, Arc::new(Quiet));
+        tx.send(key, b"early");
+        tx.close(key);
+        let ops: Vec<u16> = guest.receive().iter().map(|(h, _)| h.op).collect();
+        assert_eq!(ops, [VIRTIO_VSOCK_OP_REQUEST, VIRTIO_VSOCK_OP_RST]);
+        assert!(guest.dev.inner.lock().unwrap().conns.is_empty());
     }
 }

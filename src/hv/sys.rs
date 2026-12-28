@@ -66,6 +66,8 @@ extern "C" {
     pub fn hv_vm_get_max_vcpu_count(max_vcpu_count: *mut u32) -> hv_return_t;
     pub fn hv_vm_create(config: hv_vm_config_t) -> hv_return_t;
     pub fn hv_vm_destroy() -> hv_return_t;
+    pub fn hv_vm_allocate(uvap: *mut *mut c_void, size: usize, flags: u64) -> hv_return_t;
+    pub fn hv_vm_deallocate(uva: *mut c_void, size: usize) -> hv_return_t;
     pub fn hv_vm_map(
         addr: *mut c_void,
         ipa: hv_ipa_t,
@@ -86,6 +88,8 @@ extern "C" {
     ) -> hv_return_t;
     pub fn hv_gic_create(gic_config: hv_gic_config_t) -> hv_return_t;
     pub fn hv_gic_set_spi(intid: u32, level: bool) -> hv_return_t;
+    pub fn hv_gic_set_distributor_reg(reg: u16, value: u64) -> hv_return_t;
+    pub fn hv_gic_set_redistributor_reg(vcpu: hv_vcpu_t, reg: u32, value: u64) -> hv_return_t;
     pub fn hv_gic_get_distributor_size(distributor_size: *mut usize) -> hv_return_t;
     pub fn hv_gic_get_distributor_base_alignment(
         distributor_base_alignment: *mut usize,

@@ -3,6 +3,8 @@
 **Measured on:** Apple M5 (10 cores, 16 GB unified RAM), macOS 27.3.1 (arm64)  
 **Target inspected:** Android Emulator `37.1.11` (`build_id 15917651`) + `Pixel_9_Pro_XL` AVD (Android 17 / API 37.2 `arm64-v8a`, 16 KB page size, kernel `6.12.81-android16`)
 
+> **Correction, 28 December 2026.** The CPU figures below were taken seconds after boot, while Android was still busy, so they do not show a settled idle. Measured again after more than a minute, the emulator used 13 – 29% of a core. The CPU cost of drawing without a window is real: about 400% while scrolling. The [README](../README.md) has a comparison under equal conditions. This text was written before droidvm, and some of its plans turned out differently.
+
 ---
 
 ## 1. Empirical Benchmarks (Live Runs on This Mac)
@@ -13,7 +15,7 @@ Cold-booting `Pixel_9_Pro_XL` (`-read-only -no-snapshot-load -no-snapshot-save -
 |---|---|---|
 | **Cold boot to `sys.boot_completed=1`** | **18.63 s** | **12.38 s** |
 | **Selected Vulkan / GLES backend** | **Lavapipe (`llvmpipe` CPU) + SwANGLE (CPU)** | **MoltenVK + Apple OpenGL 4.1 (GLES 3.0)** |
-| **CPU usage right after boot / settled idle** | **638.7% CPU** (post-boot) | **242.6% CPU** (8 s after boot, idle home screen) |
+| **CPU usage right after boot** | **638.7% CPU** | **242.6% CPU** (8 s after boot, home screen) |
 | **Host RAM (RSS)** | 1.75 GB (immediately at boot) | **3.91 GB** (23.3% of 16 GB Mac) |
 | **Host threads (`qemu` + `netsimd`)** | 100+ (`netsimd` alone = 40 threads) | **145 threads** (105 in QEMU + 40 in `netsimd`) |
 | **Disk footprint (`Pixel_9_Pro_XL.avd`)** | **19 GB** (`14 GB` qcow2 + `3.9 GB` snapshot) | Same |

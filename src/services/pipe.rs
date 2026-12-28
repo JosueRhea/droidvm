@@ -2,66 +2,95 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use super::motion::{Gps, Motion, Push, Sensors};
 use crate::devices::virtio::vsock::{
     ConnKey, VsockConnectionHandler, VsockHostListener, VsockSender,
 };
 
 pub const VSOCK_PIPE_PORT: u32 = 5000;
 
-/// Multiplexes Android `qemu_pipe_open_ns` connections over virtio-vsock port 5000.
-pub struct AndroidPipeListener {
-    boot_props: Arc<Vec<(String, String)>>,
+/// Runs once, when Android reports that it has finished booting.
+pub type OnBoot = Arc<dyn Fn() + Send + Sync>;
+
+/// The small services Android expects from an emulator, apart from OpenGL and adb.
+pub struct PipeServices {
+    boot_props: Vec<(String, String)>,
     vm_start: Instant,
     boot_completed: Arc<AtomicBool>,
+    on_boot: OnBoot,
+    motion: Arc<Motion>,
     debug: bool,
 }
 
-impl AndroidPipeListener {
+impl PipeServices {
     pub fn new(
         boot_props: Vec<(String, String)>,
         vm_start: Instant,
         boot_completed: Arc<AtomicBool>,
+        on_boot: OnBoot,
+        motion: Arc<Motion>,
         debug: bool,
     ) -> Arc<Self> {
-        Arc::new(Self {
-            boot_props: Arc::new(boot_props),
-            vm_start,
-            boot_completed,
-            debug,
-        })
+        Arc::new(Self { boot_props, vm_start, boot_completed, on_boot, motion, debug })
+    }
+
+    pub fn debug(&self) -> bool {
+        self.debug
+    }
+
+    /// `push` sends to the guest later on, for services that speak without being asked.
+    pub fn session(self: &Arc<Self>, push: Push) -> PipeSession {
+        let sensors = Sensors::new(self.motion.clone());
+        PipeSession { host: self.clone(), service: None, buf: Vec::with_capacity(256), push, sensors, _gps: None }
+    }
+
+    /// Android says that it finished booting. Only the first time counts.
+    pub fn booted(&self) {
+        if !self.boot_completed.swap(true, Ordering::SeqCst) {
+            eprintln!("[droidvm] *** ANDROID BOOT COMPLETED in {:.2}s ***", self.vm_start.elapsed().as_secs_f64());
+            (self.on_boot)();
+        }
     }
 }
+
+/// How much a small service keeps for a guest that does not read. Old readings are of no use to it anyway.
+pub const MOST_UNREAD: usize = 16 << 10;
+
+/// Newer images reach the services through virtio-vsock port 5000.
+pub struct AndroidPipeListener(pub Arc<PipeServices>);
 
 impl VsockHostListener for AndroidPipeListener {
-    fn on_accept(&self, _key: ConnKey) -> Option<Arc<dyn VsockConnectionHandler>> {
-        Some(Arc::new(PipeSession {
-            boot_props: self.boot_props.clone(),
-            vm_start: self.vm_start,
-            boot_completed: self.boot_completed.clone(),
-            debug: self.debug,
-            state: Mutex::new(PipeSessionState {
-                service: None,
-                buf: Vec::with_capacity(256),
-            }),
-        }))
+    fn on_accept(&self, key: ConnKey, tx: &VsockSender) -> Option<Arc<dyn VsockConnectionHandler>> {
+        let tx = tx.clone();
+        let push: Push = Arc::new(move |data| tx.send_unless_behind(key, data, MOST_UNREAD));
+        Some(Arc::new(VsockSession(Mutex::new(self.0.session(push)))))
     }
 }
 
-struct PipeSessionState {
+struct VsockSession(Mutex<PipeSession>);
+
+impl VsockConnectionHandler for VsockSession {
+    fn on_data(&self, key: ConnKey, data: &[u8], tx: &VsockSender) {
+        self.0.lock().unwrap().feed(data, &mut |reply| tx.send(key, reply));
+    }
+
+    fn on_close(&self, _key: ConnKey) {}
+}
+
+/// One connection. The guest first sends the service's name, ending in a zero.
+pub struct PipeSession {
+    host: Arc<PipeServices>,
     service: Option<String>,
     buf: Vec<u8>,
+    push: Push,
+    sensors: Sensors,
+    _gps: Option<Gps>,
 }
 
-struct PipeSession {
-    boot_props: Arc<Vec<(String, String)>>,
-    vm_start: Instant,
-    boot_completed: Arc<AtomicBool>,
-    debug: bool,
-    state: Mutex<PipeSessionState>,
-}
+type Reply<'a> = &'a mut dyn FnMut(&[u8]);
 
 impl PipeSession {
-    fn handle_service_data(&self, svc: &str, buf: &mut Vec<u8>, key: ConnKey, tx: &VsockSender) {
+    fn handle_service_data(&mut self, svc: &str, buf: &mut Vec<u8>, reply: Reply) {
         if svc == "qemud:boot-properties" || svc == "boot-properties" {
             // qemud protocol: 4 ASCII hex digits length prefix + payload
             while buf.len() >= 4 {
@@ -79,7 +108,7 @@ impl PipeSession {
                         let raw = String::from_utf8_lossy(buf).trim().to_string();
                         buf.clear();
                         if raw.starts_with("list") {
-                            self.send_boot_props(key, tx);
+                            self.send_boot_props(reply);
                         }
                         return;
                     }
@@ -90,11 +119,11 @@ impl PipeSession {
                 let msg = buf[4..4 + msg_len].to_vec();
                 buf.drain(..4 + msg_len);
                 let cmd = String::from_utf8_lossy(&msg);
-                if self.debug {
+                if self.host.debug {
                     eprintln!("[pipe:boot-properties] cmd={cmd:?}");
                 }
                 if cmd.trim_end_matches('\0') == "list" {
-                    self.send_boot_props(key, tx);
+                    self.send_boot_props(reply);
                 }
             }
             return;
@@ -121,22 +150,18 @@ impl PipeSession {
                         .to_string()
                 };
 
-                if self.debug || cmd_str == "bootcomplete" {
+                if self.host.debug || cmd_str == "bootcomplete" {
                     eprintln!("[pipe:QemuMiscPipe] cmd={cmd_str:?}");
                 }
                 if cmd_str == "bootcomplete" {
-                    self.boot_completed.store(true, Ordering::SeqCst);
-                    eprintln!(
-                        "[droidvm] *** ANDROID BOOT COMPLETED in {:.2}s ***",
-                        self.vm_start.elapsed().as_secs_f64()
-                    );
+                    self.host.booted();
                 }
 
                 // Reply with u32_le(3) + "OK\0"
                 let mut resp = Vec::with_capacity(7);
                 resp.extend_from_slice(&3u32.to_le_bytes());
                 resp.extend_from_slice(b"OK\0");
-                tx.send(key, &resp);
+                reply(&resp);
             }
             return;
         }
@@ -159,13 +184,10 @@ impl PipeSession {
                 buf.drain(..4 + msg_len);
                 let cmd = String::from_utf8_lossy(&msg);
                 let cmd = cmd.trim_end_matches('\0');
-                if self.debug {
+                if self.host.debug {
                     eprintln!("[pipe:sensors] cmd={cmd:?}");
                 }
-                if cmd == "list-sensors" {
-                    // Bitmask 0 -> registers ISensors/default immediately with zero polling overhead
-                    tx.send(key, b"00010");
-                }
+                self.sensors.command(cmd, &self.push);
             }
             return;
         }
@@ -173,71 +195,68 @@ impl PipeSession {
         if svc == "qemud:camera" || svc == "camera" {
             let cmd = String::from_utf8_lossy(buf).trim_end_matches('\0').to_string();
             buf.clear();
-            if self.debug {
+            if self.host.debug {
                 eprintln!("[pipe:camera] cmd={cmd:?}");
             }
             if cmd.starts_with("list") {
-                tx.send(key, b"ok:\0");
+                reply(b"ok:\0");
             } else {
-                tx.send(key, b"ok\0");
+                reply(b"ok\0");
             }
             return;
         }
 
         // For other services (refcount, GLProcessPipe, etc.) keep open cleanly
-        if self.debug && !buf.is_empty() {
+        if self.host.debug && !buf.is_empty() {
             eprintln!("[pipe:{svc}] received {} bytes", buf.len());
         }
         buf.clear();
     }
 
-    fn send_boot_props(&self, key: ConnKey, tx: &VsockSender) {
+    fn send_boot_props(&self, reply: Reply) {
         let mut out = Vec::new();
-        for (k, v) in self.boot_props.iter() {
+        for (k, v) in self.host.boot_props.iter() {
             let line = format!("{k}={v}");
             out.extend_from_slice(format!("{:04x}", line.len()).as_bytes());
             out.extend_from_slice(line.as_bytes());
         }
         // Terminate property list with NUL payload ("0001\0") + "0000"
         out.extend_from_slice(b"0001\0");
-        tx.send(key, &out);
-        if self.debug {
+        reply(&out);
+        if self.host.debug {
             eprintln!(
                 "[pipe:boot-properties] sent {} properties ({} bytes)",
-                self.boot_props.len(),
+                self.host.boot_props.len(),
                 out.len()
             );
         }
     }
-}
-
-impl VsockConnectionHandler for PipeSession {
-    fn on_data(&self, key: ConnKey, data: &[u8], tx: &VsockSender) {
-        let mut st = self.state.lock().unwrap();
-        st.buf.extend_from_slice(data);
-
-        if st.service.is_none() {
-            // First message on port 5000 is NUL-terminated pipe service name
-            let Some(nul_pos) = st.buf.iter().position(|&b| b == 0) else {
-                return;
-            };
-            let raw_name = String::from_utf8_lossy(&st.buf[..nul_pos]).to_string();
-            st.buf.drain(..=nul_pos);
-            let svc = raw_name
-                .strip_prefix("pipe:")
-                .unwrap_or(&raw_name)
-                .to_string();
-            if self.debug || svc == "qemud:boot-properties" || svc == "QemuMiscPipe" {
-                eprintln!("[pipe] guest opened service '{svc}' (raw='{raw_name}')");
+    /// Takes what the guest sent and answers it.
+    pub fn feed(&mut self, data: &[u8], reply: Reply) {
+        self.buf.extend_from_slice(data);
+        let svc = match self.service.take() {
+            Some(svc) => svc,
+            None => {
+                let Some(nul_pos) = self.buf.iter().position(|&b| b == 0) else {
+                    return;
+                };
+                let raw_name = String::from_utf8_lossy(&self.buf[..nul_pos]).into_owned();
+                self.buf.drain(..=nul_pos);
+                let svc = raw_name.strip_prefix("pipe:").unwrap_or(&raw_name).to_string();
+                if self.host.debug || svc == "qemud:boot-properties" || svc == "QemuMiscPipe" {
+                    eprintln!("[pipe] guest opened service '{svc}' (raw='{raw_name}')");
+                }
+                if svc == "qemud:gps" || svc == "gps" {
+                    self._gps = Some(Gps::new(self.host.motion.clone(), self.push.clone()));
+                }
+                svc
             }
-            st.service = Some(svc);
+        };
+        let mut buf = std::mem::take(&mut self.buf);
+        if !buf.is_empty() {
+            self.handle_service_data(&svc, &mut buf, reply);
         }
-
-        let svc = st.service.clone().unwrap();
-        if !st.buf.is_empty() {
-            self.handle_service_data(&svc, &mut st.buf, key, tx);
-        }
+        self.buf = buf;
+        self.service = Some(svc);
     }
-
-    fn on_close(&self, _key: ConnKey) {}
 }

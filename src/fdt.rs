@@ -12,6 +12,14 @@ const FDT_END: u32 = 9;
 pub const GIC_PHANDLE: u32 = 1;
 pub const CLK_PHANDLE: u32 = 2;
 
+/// A device of Google's emulator. `name` is what its driver looks for, without the vendor.
+pub struct GoldfishNode {
+    pub name: &'static str,
+    pub base: u64,
+    pub size: u64,
+    pub spi_offset: u32,
+}
+
 pub struct VirtioMmioNode {
     pub base: u64,
     pub size: u64,
@@ -26,10 +34,22 @@ pub struct FdtConfig<'a> {
     pub gic: GicLayout,
     pub pl011_base: u64,
     pub pl011_spi_offset: u32,
+    pub pl031_base: u64,
+    pub pl031_spi_offset: u32,
     pub initrd_start: Option<u64>,
     pub initrd_end: Option<u64>,
     pub bootargs: &'a str,
     pub virtio_devices: &'a [VirtioMmioNode],
+    pub goldfish_devices: &'a [GoldfishNode],
+    pub vendor_partition: Option<&'a str>,
+    pub pci: Option<PciNode>,
+}
+
+/// A PCI bus with a window for registers and one, prefetchable, for memory. Each is a start and a length.
+pub struct PciNode {
+    pub config: (u64, u64),
+    pub registers: (u64, u64),
+    pub memory: (u64, u64),
 }
 
 struct FdtBuilder {
@@ -280,6 +300,15 @@ pub fn build_fdt(cfg: &FdtConfig<'_>) -> Vec<u8> {
     b.prop_str_list("clock-names", &["uartclk", "apb_pclk"]);
     b.end_node();
 
+    // /pl031 real-time clock
+    b.begin_node(&format!("pl031@{:x}", cfg.pl031_base));
+    b.prop_str_list("compatible", &["arm,pl031", "arm,primecell"]);
+    b.prop_u64_list("reg", &[cfg.pl031_base, 0x1000]);
+    b.prop_u32_list("interrupts", &[0, cfg.pl031_spi_offset, 4]);
+    b.prop_u32("clocks", CLK_PHANDLE);
+    b.prop_str("clock-names", "apb_pclk");
+    b.end_node();
+
     // /firmware/android/vbmeta (for Android Verified Boot first-stage mount)
     b.begin_node("firmware");
     b.begin_node("android");
@@ -288,10 +317,50 @@ pub fn build_fdt(cfg: &FdtConfig<'_>) -> Vec<u8> {
     b.prop_str("compatible", "android,vbmeta");
     b.prop_str("parts", "vbmeta");
     b.end_node();
+    if let Some(dev) = cfg.vendor_partition {
+        // Android 9 mounts this one before it can read its list of file systems.
+        b.begin_node("fstab");
+        b.prop_str("compatible", "android,fstab");
+        b.begin_node("vendor");
+        b.prop_str("compatible", "android,vendor");
+        b.prop_str("dev", dev);
+        b.prop_str("type", "ext4");
+        b.prop_str("mnt_flags", "noatime,ro,errors=panic");
+        b.prop_str("fsmgr_flags", "wait");
+        b.end_node();
+        b.end_node();
+    }
     b.end_node();
     b.end_node();
 
-    // VirtIO-MMIO slots (modern v2)
+    for dev in cfg.goldfish_devices {
+        b.begin_node(&format!("{}@{:x}", dev.name.replace('-', "_"), dev.base));
+        // The kernels of Android 8 and older use the second name.
+        b.prop_str_list("compatible", &[&format!("google,{}", dev.name), &format!("generic,{}", dev.name)]);
+        b.prop_u64_list("reg", &[dev.base, dev.size]);
+        b.prop_u32_list("interrupts", &[0, dev.spi_offset, 4]);
+        b.end_node();
+    }
+
+    if let Some(pci) = &cfg.pci {
+        let split = |v: u64| [(v >> 32) as u32, v as u32];
+        let range = |kind: u32, (base, size): (u64, u64)| {
+            let ([hi, lo], [size_hi, size_lo]) = (split(base), split(size));
+            [kind, hi, lo, hi, lo, size_hi, size_lo] // address on the bus, address outside, length
+        };
+        b.begin_node(&format!("pcie@{:x}", pci.config.0));
+        b.prop_str("compatible", "pci-host-ecam-generic");
+        b.prop_str("device_type", "pci");
+        b.prop_u32("#address-cells", 3);
+        b.prop_u32("#size-cells", 2);
+        b.prop_u32_list("bus-range", &[0, 0]);
+        b.prop_u64_list("reg", &[pci.config.0, pci.config.1]);
+        b.prop_u32_list("ranges", &[range(0x0200_0000, pci.registers), range(0x4300_0000, pci.memory)].concat());
+        b.prop_empty("dma-coherent");
+        b.end_node();
+    }
+
+    // VirtIO-MMIO slots
     for dev in cfg.virtio_devices {
         b.begin_node(&format!("virtio_mmio@{:x}", dev.base));
         b.prop_str("compatible", "virtio,mmio");
