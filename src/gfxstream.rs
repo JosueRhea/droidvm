@@ -81,6 +81,16 @@ pub struct Iovec {
 }
 
 pub type FenceCallback = extern "C" fn(user_data: *mut c_void, fence: *const StreamRendererFence);
+pub type PostFrameCallback = extern "C" fn(
+    context: *mut c_void,
+    display_id: u32,
+    width: c_int,
+    height: c_int,
+    ydir: c_int,
+    format: c_int,
+    pix_type: c_int,
+    pixels: *mut u8,
+);
 
 // STREAM_RENDERER_PARAM_* keys
 pub const PARAM_USER_DATA: u64 = 1;
@@ -145,6 +155,10 @@ type FnResourceUnmap = unsafe extern "C" fn(u32) -> c_int;
 type FnResourceMapInfo = unsafe extern "C" fn(u32, *mut u32) -> c_int;
 type FnCreateFence = unsafe extern "C" fn(*const StreamRendererFence) -> c_int;
 type FnFlush = unsafe extern "C" fn(u32);
+type FnGetFb = unsafe extern "C" fn() -> *mut c_void;
+type FnFbSetPostCallback =
+    unsafe extern "C" fn(*mut c_void, PostFrameCallback, *mut c_void, u32, bool);
+type FnSetVsyncHz = unsafe extern "C" fn(i32);
 
 pub struct Gfxstream {
     _handle: *mut c_void,
@@ -169,6 +183,9 @@ pub struct Gfxstream {
     pub resource_map_info_fn: FnResourceMapInfo,
     pub create_fence_fn: FnCreateFence,
     pub flush_fn: FnFlush,
+    pub get_fb_fn: Option<FnGetFb>,
+    pub fb_set_post_cb_fn: Option<FnFbSetPostCallback>,
+    pub set_vsync_hz_fn: Option<FnSetVsyncHz>,
 }
 
 unsafe impl Send for Gfxstream {}
@@ -245,6 +262,13 @@ impl Gfxstream {
                 resource_map_info_fn: load_sym(handle, "stream_renderer_resource_map_info")?,
                 create_fence_fn: load_sym(handle, "stream_renderer_create_fence")?,
                 flush_fn: load_sym(handle, "stream_renderer_flush")?,
+                get_fb_fn: load_sym(handle, "_ZN9gfxstream4host11FrameBuffer5getFBEv").ok(),
+                fb_set_post_cb_fn: load_sym(
+                    handle,
+                    "_ZN9gfxstream4host11FrameBuffer15setPostCallbackEPFvPvjiiiiiPhES2_jb",
+                )
+                .ok(),
+                set_vsync_hz_fn: load_sym(handle, "android_setVsyncHz").ok(),
             })
         }
     }
@@ -276,6 +300,10 @@ impl Gfxstream {
         )
         .unwrap();
 
+        // Always use surfaceless offscreen Metal rendering in gfxstream and deliver frames
+        // directly to our double-buffered IOSurface/CALayer via FrameBuffer::setPostCallback!
+        // This avoids gfxstream's legacy Qt EmuGLViewWithMetal subwindow deadlock & RSS bloat.
+        let flags = FLAGS_USE_EGL | FLAGS_USE_SURFACELESS | FLAGS_USE_GLES | FLAGS_USE_VK;
         let mut params = [
             StreamRendererParam {
                 key: PARAM_USER_DATA,
@@ -283,7 +311,7 @@ impl Gfxstream {
             },
             StreamRendererParam {
                 key: PARAM_RENDERER_FLAGS,
-                value: FLAGS_USE_EGL | FLAGS_USE_SURFACELESS | FLAGS_USE_GLES | FLAGS_USE_VK,
+                value: flags,
             },
             StreamRendererParam {
                 key: PARAM_FENCE_CALLBACK,
@@ -479,5 +507,24 @@ impl Gfxstream {
 
     pub fn flush(&self, res_id: u32) {
         unsafe { (self.flush_fn)(res_id) }
+    }
+
+    /// Attach a zero-deadlock BGRA frame-post callback directly to `gfxstream::host::FrameBuffer`.
+    pub fn set_post_callback(&self, cb: PostFrameCallback, ctx: *mut c_void) -> bool {
+        let (Some(get_fb), Some(set_cb)) = (self.get_fb_fn, self.fb_set_post_cb_fn) else {
+            return false;
+        };
+        let fb = unsafe { get_fb() };
+        if fb.is_null() {
+            return false;
+        }
+        unsafe { set_cb(fb, cb, ctx, 0, true) };
+        true
+    }
+
+    pub fn set_vsync_hz(&self, hz: i32) {
+        if let Some(f) = self.set_vsync_hz_fn {
+            unsafe { f(hz) };
+        }
     }
 }

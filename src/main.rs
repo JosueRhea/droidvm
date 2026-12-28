@@ -7,6 +7,7 @@ mod mem;
 mod psci;
 mod services;
 mod storage;
+mod window;
 
 use std::fs::File;
 use std::path::PathBuf;
@@ -27,6 +28,7 @@ use crate::devices::pl011::Pl011;
 use crate::devices::virtio::blk::VirtioBlk;
 use crate::devices::virtio::console::VirtioConsole;
 use crate::devices::virtio::gpu::{VirtioGpu, VirtioGpuMmio, GPU_SHM_BASE, GPU_SHM_LEN};
+use crate::devices::virtio::input::{VirtioKeyboard, VirtioTouchscreen};
 use crate::devices::virtio::rng::VirtioRng;
 use crate::devices::virtio::vsock::{VirtioVsock, VirtioVsockMmio, GUEST_CID};
 use crate::devices::virtio::VirtioMmioDevice;
@@ -68,12 +70,24 @@ struct Args {
     data_dir: Option<PathBuf>,
 
     /// Guest RAM in MiB
-    #[arg(long, default_value_t = 4096)]
+    #[arg(long, default_value_t = 3072)]
     ram_mb: usize,
 
     /// Number of vCPUs
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, default_value_t = 6)]
     cpus: u32,
+
+    /// Display width in pixels
+    #[arg(long, default_value_t = 720)]
+    width: u32,
+
+    /// Display height in pixels
+    #[arg(long, default_value_t = 1280)]
+    height: u32,
+
+    /// Run without opening a native macOS Metal display window
+    #[arg(long, default_value_t = false)]
+    headless: bool,
 
     /// Host TCP port bridged to guest adbd over virtio-vsock (0 disables)
     #[arg(long, default_value_t = 5555)]
@@ -133,6 +147,36 @@ fn read_host_adb_pubkey() -> Option<String> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+
+    if args.headless {
+        return run_vm(args, None);
+    }
+
+    // macOS AppKit requires NSWindow + NSApp event loop on the main thread (thread 0).
+    // Size the window at 0.5x points for crisp 2x Retina pixel mapping (e.g. 360x640 pt -> 720x1280 px).
+    let win_w = ((args.width / 2).max(240)) as i32;
+    let win_h = ((args.height / 2).max(320)) as i32;
+    let title = format!("droidvm — Android 17 ({}x{} Metal)", args.width, args.height);
+    let win_handle = window::create_window(win_w, win_h, &title);
+
+    let vmm_thread = thread::Builder::new()
+        .name("vmm-main".to_string())
+        .spawn(move || {
+            if let Err(e) = run_vm(args, Some((win_handle, win_w, win_h))) {
+                eprintln!("[droidvm] Fatal VM error: {e}");
+            }
+            window::stop_event_loop();
+        })?;
+
+    window::run_event_loop();
+    let _ = vmm_thread.join();
+    std::process::exit(0);
+}
+
+fn run_vm(
+    args: Args,
+    native_window: Option<(window::NativeWindowHandle, i32, i32)>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let t_start = Instant::now();
 
     let (kernel_path, initrd_path, system_img, vendor_img, encryptionkey_img, vbmeta_params) =
@@ -352,11 +396,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "[droidvm] Attached virtio-vsock (guest CID={GUEST_CID}, pipe mux port {VSOCK_PIPE_PORT}) @ 0x{vsock_base:x}"
     );
 
-    // Slot 22: Hardware-accelerated VirtIO-GPU 3D (gfxstream + Mesa KosmicKrisp Vulkan-on-Metal + zero-copy blobs!)
+    // Slot 22: Hardware-accelerated VirtIO-GPU 3D (gfxstream + Mesa KosmicKrisp + ANGLE Metal + zero-copy blobs!)
     let gpu_slot = 22u32;
     let gpu_base = VIRTIO_MMIO_BASE + (gpu_slot as u64) * VIRTIO_MMIO_STRIDE;
     let gpu_spi_off = VIRTIO_SPI_BASE_OFFSET + gpu_slot;
-    let gpu = VirtioGpu::new(720, 1280, mem.clone(), 32 + gpu_spi_off, true)?;
+    let gpu = VirtioGpu::new(
+        args.width,
+        args.height,
+        mem.clone(),
+        32 + gpu_spi_off,
+        true,
+        native_window,
+    )?;
     bus.register(
         gpu_base,
         VIRTIO_MMIO_STRIDE,
@@ -368,11 +419,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         spi_offset: gpu_spi_off,
     });
     eprintln!(
-        "[droidvm] Attached virtio-gpu 3D (KosmicKrisp Metal, 720x1280, SHM=0x{:x} {} MiB) @ 0x{:x}",
+        "[droidvm] Attached virtio-gpu 3D (KosmicKrisp + ANGLE Metal, {}x{}, SHM=0x{:x} {} MiB) @ 0x{:x}",
+        args.width,
+        args.height,
         GPU_SHM_BASE,
         GPU_SHM_LEN / (1024 * 1024),
         gpu_base
     );
+
+    // Slot 20: VirtIO-Input Multitouch Touchscreen
+    let touch_slot = 20u32;
+    let touch_base = VIRTIO_MMIO_BASE + (touch_slot as u64) * VIRTIO_MMIO_STRIDE;
+    let touch_spi_off = VIRTIO_SPI_BASE_OFFSET + touch_slot;
+    let touchscreen = VirtioTouchscreen::new(mem.clone(), 32 + touch_spi_off);
+    bus.register(touch_base, VIRTIO_MMIO_STRIDE, touchscreen.mmio());
+    virtio_nodes.push(VirtioMmioNode {
+        base: touch_base,
+        size: VIRTIO_MMIO_STRIDE,
+        spi_offset: touch_spi_off,
+    });
+
+    // Slot 19: VirtIO-Input Keyboard
+    let kbd_slot = 19u32;
+    let kbd_base = VIRTIO_MMIO_BASE + (kbd_slot as u64) * VIRTIO_MMIO_STRIDE;
+    let kbd_spi_off = VIRTIO_SPI_BASE_OFFSET + kbd_slot;
+    let keyboard = VirtioKeyboard::new(mem.clone(), 32 + kbd_spi_off);
+    bus.register(kbd_base, VIRTIO_MMIO_STRIDE, keyboard.mmio());
+    virtio_nodes.push(VirtioMmioNode {
+        base: kbd_base,
+        size: VIRTIO_MMIO_STRIDE,
+        spi_offset: kbd_spi_off,
+    });
+    eprintln!(
+        "[droidvm] Attached virtio-input touchscreen (@ 0x{touch_base:x}) + keyboard (@ 0x{kbd_base:x})"
+    );
+
+    if native_window.is_some() {
+        window::attach_input(touchscreen.clone(), keyboard.clone());
+    }
 
     let bus = Arc::new(bus);
 
@@ -459,6 +543,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let adb_shutdown = Arc::new(AtomicBool::new(false));
     if args.adb_port != 0 {
         services::adb::spawn_adb_tcp_bridge(args.adb_port, vsock.sender(), adb_shutdown.clone())?;
+    }
+
+    // Wire native window close button -> clean VM shutdown
+    if native_window.is_some() {
+        let psci_close = psci.clone();
+        let ids_close = vcpu_ids.clone();
+        let adb_close = adb_shutdown.clone();
+        window::set_on_close(move || {
+            eprintln!("[droidvm] Window closed, shutting down VM cleanly...");
+            adb_close.store(true, Ordering::SeqCst);
+            psci_close.request_shutdown();
+            let mut ids = ids_close.lock().unwrap().clone();
+            let _ = hv::force_exit_vcpus(&mut ids);
+        });
     }
 
     // Install SIGINT/SIGTERM handler so Ctrl-C exits cleanly and flushes mutable disks
@@ -693,5 +791,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Exit directly so gfxstream background ring threads (whose guest vCPUs are already stopped)
     // do not stall process exit.
     let _ = gpu;
+    if native_window.is_some() {
+        window::stop_event_loop();
+    }
     std::process::exit(0);
 }

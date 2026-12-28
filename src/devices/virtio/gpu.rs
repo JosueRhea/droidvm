@@ -13,6 +13,7 @@ use crate::gfxstream::{
 use crate::hv;
 use crate::hv::sys;
 use crate::mem::GuestMemory;
+use crate::window::NativeWindowHandle;
 
 pub const VIRTIO_ID_GPU: u32 = 16;
 
@@ -125,6 +126,7 @@ pub struct VirtioGpu {
     resources: Mutex<GpuResources>,
     pending_fences: Mutex<Vec<PendingFence>>,
     frames_flushed: AtomicU64,
+    frames_presented: AtomicU64,
 }
 
 unsafe impl Send for VirtioGpu {}
@@ -139,6 +141,31 @@ extern "C" fn gfxstream_fence_cb(user_data: *mut c_void, fence: *const StreamRen
     gpu.complete_fences(f);
 }
 
+extern "C" fn gfxstream_post_frame_cb(
+    user_data: *mut c_void,
+    _display_id: u32,
+    width: std::ffi::c_int,
+    height: std::ffi::c_int,
+    ydir: std::ffi::c_int,
+    _format: std::ffi::c_int,
+    _pix_type: std::ffi::c_int,
+    pixels: *mut u8,
+) {
+    if pixels.is_null() || width <= 0 || height <= 0 {
+        return;
+    }
+    crate::window::present_bgra(width, height, ydir, pixels);
+    if !user_data.is_null() {
+        let gpu = unsafe { &*(user_data as *const VirtioGpu) };
+        let seq = gpu.frames_presented.fetch_add(1, Ordering::Relaxed) + 1;
+        if seq == 1 {
+            eprintln!(
+                "[droidvm] *** First live Metal IOSurface frame presented to macOS window ({width}x{height}, ydir={ydir})! ***"
+            );
+        }
+    }
+}
+
 impl VirtioGpu {
     pub fn new(
         width: u32,
@@ -146,6 +173,7 @@ impl VirtioGpu {
         mem: Arc<GuestMemory>,
         spi_intid: u32,
         use_kosmickrisp: bool,
+        native_window: Option<(NativeWindowHandle, i32, i32)>,
     ) -> Result<Arc<Self>, String> {
         let gfx = Gfxstream::load(use_kosmickrisp)?;
 
@@ -180,10 +208,19 @@ impl VirtioGpu {
             }),
             pending_fences: Mutex::new(Vec::new()),
             frames_flushed: AtomicU64::new(0),
+            frames_presented: AtomicU64::new(0),
         });
 
         let user_data = Arc::as_ptr(&gpu) as *mut c_void;
         gpu.gfx.init(width, height, user_data, gfxstream_fence_cb)?;
+        gpu.gfx.set_vsync_hz(60);
+
+        if let Some((_win, win_w, win_h)) = native_window {
+            let ok = gpu.gfx.set_post_callback(gfxstream_post_frame_cb, user_data);
+            eprintln!(
+                "[droidvm] Attached native macOS Metal IOSurface display ({win_w}x{win_h} pt -> {width}x{height} px, post_cb={ok})"
+            );
+        }
 
         // Dedicated FIFO GPU controlq worker thread so MMIO QueueNotify returns to the
         // guest vCPU in <1us and gfxstream/Metal work never stalls a guest vCPU!
