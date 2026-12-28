@@ -98,7 +98,7 @@ struct Args {
     logcat: Option<PathBuf>,
 
     /// Extra kernel command line arguments
-    #[arg(long, default_value = "console=ttyAMA0 earlycon=pl011,0x09000000 printk.devkmsg=on")]
+    #[arg(long, default_value = "console=ttyAMA0 earlycon=pl011,0x09000000 quiet loglevel=3")]
     cmdline: String,
 
     /// Enable verbose vsock & pipe debugging logs
@@ -474,7 +474,7 @@ fn run_vm(
              androidboot.hardware.vulkan=\"ranchu\"\n\
              androidboot.hardware.gltransport=\"virtio-gpu-asg\"\n\
              androidboot.debug.hwui.renderer=\"skiagl\"\n\
-             androidboot.debug.renderengine.backend=\"skiaglthreaded\"\n\
+             androidboot.debug.renderengine.backend=\"skiagl\"\n\
              androidboot.debug.sf.nobootanimation=\"1\"\n\
              androidboot.logcat=\"*:W\"\n",
         );

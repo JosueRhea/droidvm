@@ -127,6 +127,8 @@ pub struct VirtioGpu {
     pending_fences: Mutex<Vec<PendingFence>>,
     frames_flushed: AtomicU64,
     frames_presented: AtomicU64,
+    has_window: bool,
+    present_notify: (Mutex<Option<u32>>, Condvar),
 }
 
 unsafe impl Send for VirtioGpu {}
@@ -139,31 +141,6 @@ extern "C" fn gfxstream_fence_cb(user_data: *mut c_void, fence: *const StreamRen
     let gpu = unsafe { &*(user_data as *const VirtioGpu) };
     let f = unsafe { *fence };
     gpu.complete_fences(f);
-}
-
-extern "C" fn gfxstream_post_frame_cb(
-    user_data: *mut c_void,
-    _display_id: u32,
-    width: std::ffi::c_int,
-    height: std::ffi::c_int,
-    ydir: std::ffi::c_int,
-    _format: std::ffi::c_int,
-    _pix_type: std::ffi::c_int,
-    pixels: *mut u8,
-) {
-    if pixels.is_null() || width <= 0 || height <= 0 {
-        return;
-    }
-    crate::window::present_bgra(width, height, ydir, pixels);
-    if !user_data.is_null() {
-        let gpu = unsafe { &*(user_data as *const VirtioGpu) };
-        let seq = gpu.frames_presented.fetch_add(1, Ordering::Relaxed) + 1;
-        if seq == 1 {
-            eprintln!(
-                "[droidvm] *** First live Metal IOSurface frame presented to macOS window ({width}x{height}, ydir={ydir})! ***"
-            );
-        }
-    }
 }
 
 impl VirtioGpu {
@@ -209,6 +186,8 @@ impl VirtioGpu {
             pending_fences: Mutex::new(Vec::new()),
             frames_flushed: AtomicU64::new(0),
             frames_presented: AtomicU64::new(0),
+            has_window: native_window.is_some(),
+            present_notify: (Mutex::new(None), Condvar::new()),
         });
 
         let user_data = Arc::as_ptr(&gpu) as *mut c_void;
@@ -216,10 +195,48 @@ impl VirtioGpu {
         gpu.gfx.set_vsync_hz(60);
 
         if let Some((_win, win_w, win_h)) = native_window {
-            let ok = gpu.gfx.set_post_callback(gfxstream_post_frame_cb, user_data);
             eprintln!(
-                "[droidvm] Attached native macOS Metal IOSurface display ({win_w}x{win_h} pt -> {width}x{height} px, post_cb={ok})"
+                "[droidvm] Attached native macOS Metal IOSurface display ({win_w}x{win_h} pt -> {width}x{height} px)"
             );
+            // Dedicated off-critical-path presenter thread so Vulkan->GL ColorBuffer readback
+            // NEVER stalls virtio-gpu controlq or fence signaling!
+            let gpu_pres = gpu.clone();
+            thread::Builder::new()
+                .name("display-present".to_string())
+                .spawn(move || {
+                    let mut buf = Vec::new();
+                    while !gpu_pres.worker_stop.load(Ordering::Relaxed) {
+                        let res_id = {
+                            let (lock, cv) = &gpu_pres.present_notify;
+                            let mut pending = lock.lock().unwrap();
+                            while pending.is_none()
+                                && !gpu_pres.worker_stop.load(Ordering::Relaxed)
+                            {
+                                pending = cv.wait(pending).unwrap();
+                            }
+                            pending.take()
+                        };
+                        let Some(res_id) = res_id else {
+                            continue;
+                        };
+                        if let Some((_cb, w, h)) = gpu_pres.gfx.read_display_rgba(
+                            res_id,
+                            gpu_pres.width,
+                            gpu_pres.height,
+                            &mut buf,
+                        ) {
+                            crate::window::present_rgba(w as i32, h as i32, &buf);
+                            let pseq =
+                                gpu_pres.frames_presented.fetch_add(1, Ordering::Relaxed) + 1;
+                            if pseq == 1 {
+                                eprintln!(
+                                    "[droidvm] *** First live Metal IOSurface frame presented ({w}x{h})! ***"
+                                );
+                            }
+                        }
+                    }
+                })
+                .map_err(|e| format!("Failed to spawn display-present thread: {e}"))?;
         }
 
         // Dedicated FIFO GPU controlq worker thread so MMIO QueueNotify returns to the
@@ -436,7 +453,7 @@ impl VirtioGpu {
                 }
             }
             CMD_RESOURCE_CREATE_3D if req.len() >= 72 => {
-                let args = StreamRendererResourceCreateArgs {
+                let mut args = StreamRendererResourceCreateArgs {
                     handle: u32::from_le_bytes(req[24..28].try_into().unwrap()),
                     target: u32::from_le_bytes(req[28..32].try_into().unwrap()),
                     format: u32::from_le_bytes(req[32..36].try_into().unwrap()),
@@ -449,6 +466,9 @@ impl VirtioGpu {
                     nr_samples: u32::from_le_bytes(req[60..64].try_into().unwrap()),
                     flags: u32::from_le_bytes(req[64..68].try_into().unwrap()),
                 };
+                if args.width == self.width && args.height == self.height {
+                    args.bind |= 0x5000_0000;
+                }
                 if self.gfx.resource_create(args) != 0 {
                     resp_type = RESP_ERR_UNSPEC;
                 }
@@ -663,6 +683,11 @@ impl VirtioGpu {
                         "[droidvm] *** First hardware-accelerated Apple M5 frame flushed (res={res_id}, {}x{})! ***",
                         self.width, self.height
                     );
+                }
+                if self.has_window {
+                    let (lock, cv) = &self.present_notify;
+                    *lock.lock().unwrap() = Some(res_id);
+                    cv.notify_one();
                 }
             }
             _ => {

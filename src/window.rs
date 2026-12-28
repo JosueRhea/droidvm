@@ -20,7 +20,7 @@ extern "C" {
     ) -> *mut c_void;
     fn droidvm_window_run_loop();
     fn droidvm_window_stop();
-    fn droidvm_window_present_bgra(w: i32, h: i32, ydir: i32, pixels: *const u8);
+    fn droidvm_window_present_rgba(w: i32, h: i32, rgba_pixels: *const u8);
 }
 
 struct WindowHooks {
@@ -124,8 +124,7 @@ pub fn stop_event_loop() {
     unsafe { droidvm_window_stop() };
 }
 
-/// Present a freshly rendered BGRA8888 frame from gfxstream into the double-buffered
-/// Metal-backed `IOSurface` layer.
-pub fn present_bgra(w: i32, h: i32, ydir: i32, pixels: *const u8) {
-    unsafe { droidvm_window_present_bgra(w, h, ydir, pixels) };
+/// Present a freshly rendered RGBA8888 frame into the double-buffered Metal-backed `IOSurface` layer.
+pub fn present_rgba(w: i32, h: i32, rgba_pixels: &[u8]) {
+    unsafe { droidvm_window_present_rgba(w, h, rgba_pixels.as_ptr()) };
 }

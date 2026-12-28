@@ -80,17 +80,16 @@ pub struct Iovec {
     pub iov_len: usize,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GfxstreamRect {
+    pub pos_x: u32,
+    pub pos_y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 pub type FenceCallback = extern "C" fn(user_data: *mut c_void, fence: *const StreamRendererFence);
-pub type PostFrameCallback = extern "C" fn(
-    context: *mut c_void,
-    display_id: u32,
-    width: c_int,
-    height: c_int,
-    ydir: c_int,
-    format: c_int,
-    pix_type: c_int,
-    pixels: *mut u8,
-);
 
 // STREAM_RENDERER_PARAM_* keys
 pub const PARAM_USER_DATA: u64 = 1;
@@ -156,8 +155,18 @@ type FnResourceMapInfo = unsafe extern "C" fn(u32, *mut u32) -> c_int;
 type FnCreateFence = unsafe extern "C" fn(*const StreamRendererFence) -> c_int;
 type FnFlush = unsafe extern "C" fn(u32);
 type FnGetFb = unsafe extern "C" fn() -> *mut c_void;
-type FnFbSetPostCallback =
-    unsafe extern "C" fn(*mut c_void, PostFrameCallback, *mut c_void, u32, bool);
+type FnGetLastPostedCb = unsafe extern "C" fn(*mut c_void) -> u32;
+type FnReadColorBufferFmt = unsafe extern "C" fn(
+    *mut c_void,
+    u32,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    u32,
+    *mut c_void,
+    u64,
+);
 type FnSetVsyncHz = unsafe extern "C" fn(i32);
 
 pub struct Gfxstream {
@@ -184,7 +193,8 @@ pub struct Gfxstream {
     pub create_fence_fn: FnCreateFence,
     pub flush_fn: FnFlush,
     pub get_fb_fn: Option<FnGetFb>,
-    pub fb_set_post_cb_fn: Option<FnFbSetPostCallback>,
+    pub get_last_posted_cb_fn: Option<FnGetLastPostedCb>,
+    pub read_color_buffer_fmt_fn: Option<FnReadColorBufferFmt>,
     pub set_vsync_hz_fn: Option<FnSetVsyncHz>,
 }
 
@@ -263,9 +273,14 @@ impl Gfxstream {
                 create_fence_fn: load_sym(handle, "stream_renderer_create_fence")?,
                 flush_fn: load_sym(handle, "stream_renderer_flush")?,
                 get_fb_fn: load_sym(handle, "_ZN9gfxstream4host11FrameBuffer5getFBEv").ok(),
-                fb_set_post_cb_fn: load_sym(
+                get_last_posted_cb_fn: load_sym(
                     handle,
-                    "_ZN9gfxstream4host11FrameBuffer15setPostCallbackEPFvPvjiiiiiPhES2_jb",
+                    "_ZN9gfxstream4host11FrameBuffer24getLastPostedColorBufferEv",
+                )
+                .ok(),
+                read_color_buffer_fmt_fn: load_sym(
+                    handle,
+                    "_ZN9gfxstream4host11FrameBuffer15readColorBufferEjiiiiNS0_15GfxstreamFormatEPvy",
                 )
                 .ok(),
                 set_vsync_hz_fn: load_sym(handle, "android_setVsyncHz").ok(),
@@ -280,18 +295,17 @@ impl Gfxstream {
         user_data: *mut c_void,
         fence_cb: FenceCallback,
     ) -> Result<(), String> {
-        // Enable every modern fast-path feature that QEMU 2.12 disabled on macOS!
+        // Pure ANGLE-on-Metal with GL HostComposition (matching macOS advancedFeatures.ini):
+        // CompositorGl composites all Android layers directly on Apple M5 Metal into the display ColorBuffer!
         let feats = CString::new(
             "VirtioGpuNext:enabled,\
              VirtioGpuFenceContexts:enabled,\
              VirtioGpuNativeSync:enabled,\
              HasSharedSlotsHostMemoryAllocator:enabled,\
-             Vulkan:enabled,\
-             VulkanQueueSubmitWithCommands:enabled,\
-             VulkanBatchedDescriptorSetUpdate:enabled,\
-             VulkanVirtualQueue:enabled,\
+             Vulkan:disabled,\
              HostComposition:enabled,\
              AsyncComposeSupport:enabled,\
+             GlAsyncSwap:enabled,\
              Minigbm:enabled,\
              HwcMultiConfigs:enabled,\
              NoDelayCloseColorBuffer:enabled,\
@@ -300,10 +314,7 @@ impl Gfxstream {
         )
         .unwrap();
 
-        // Always use surfaceless offscreen Metal rendering in gfxstream and deliver frames
-        // directly to our double-buffered IOSurface/CALayer via FrameBuffer::setPostCallback!
-        // This avoids gfxstream's legacy Qt EmuGLViewWithMetal subwindow deadlock & RSS bloat.
-        let flags = FLAGS_USE_EGL | FLAGS_USE_SURFACELESS | FLAGS_USE_GLES | FLAGS_USE_VK;
+        let flags = FLAGS_USE_EGL | FLAGS_USE_SURFACELESS | FLAGS_USE_GLES;
         let mut params = [
             StreamRendererParam {
                 key: PARAM_USER_DATA,
@@ -509,17 +520,63 @@ impl Gfxstream {
         unsafe { (self.flush_fn)(res_id) }
     }
 
-    /// Attach a zero-deadlock BGRA frame-post callback directly to `gfxstream::host::FrameBuffer`.
-    pub fn set_post_callback(&self, cb: PostFrameCallback, ctx: *mut c_void) -> bool {
-        let (Some(get_fb), Some(set_cb)) = (self.get_fb_fn, self.fb_set_post_cb_fn) else {
+    /// Read back a specific ColorBuffer (`cb_handle`) directly as RGBA8888 pixels.
+    pub fn read_color_buffer_rgba(
+        &self,
+        cb_handle: u32,
+        w: u32,
+        h: u32,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let (Some(get_fb), Some(read_cb)) = (self.get_fb_fn, self.read_color_buffer_fmt_fn) else {
             return false;
         };
         let fb = unsafe { get_fb() };
-        if fb.is_null() {
+        if fb.is_null() || cb_handle == 0 {
             return false;
         }
-        unsafe { set_cb(fb, cb, ctx, 0, true) };
+        let needed = (w as usize) * (h as usize) * 4;
+        if out.len() < needed {
+            out.resize(needed, 0);
+        }
+        unsafe {
+            read_cb(
+                fb,
+                cb_handle,
+                0,
+                0,
+                w as c_int,
+                h as c_int,
+                1, // GfxstreamFormat::R8G8B8A8_UNORM
+                out.as_mut_ptr() as *mut c_void,
+                needed as u64,
+            );
+        }
         true
+    }
+
+    pub fn read_display_rgba(
+        &self,
+        res_id: u32,
+        w: u32,
+        h: u32,
+        out: &mut Vec<u8>,
+    ) -> Option<(u32, u32, u32)> {
+        let get_fb = self.get_fb_fn?;
+        let fb = unsafe { get_fb() };
+        if fb.is_null() {
+            return None;
+        }
+        let posted = self
+            .get_last_posted_cb_fn
+            .map(|f| unsafe { f(fb) })
+            .unwrap_or(0);
+        let cb_handle = if posted != 0 { posted } else { res_id };
+        if self.read_color_buffer_rgba(cb_handle, w, h, out) {
+            Some((cb_handle, w, h))
+        } else {
+            None
+        }
     }
 
     pub fn set_vsync_hz(&self, hz: i32) {
